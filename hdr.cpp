@@ -25,6 +25,7 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <algorithm>
 
 namespace {
 
@@ -52,6 +53,7 @@ struct Settings {
     bool enabled = true;
     int mode = 1; // MODE_SCENE, MODE_STRETCH or MODE_OFF
     int toggle_key = VK_F9;
+    bool scene_copy_at_present = false; // copy the scene when the frame is shown, not at the start of Composite
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     bool debug_fake_scene = false;
@@ -74,6 +76,7 @@ void read_settings() {
     g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
     g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
     g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
+    g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
@@ -113,7 +116,7 @@ Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
     float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
     Ratios r;
-    r.mid = float4(m * ls, m * lh, m, 0);
+    r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
     r.high = float4(h * ls, h * lh, h, 0);
     return r;
 }
@@ -622,9 +625,10 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
             release(staging);
         }
         log_line("Frame %d: real HDR: curve exponent %.3f; midtones share %.3f (log picture %.3f, log scene %.3f), "
-                 "bright areas share %.4f (log picture %.3f, log scene %.3f); scene centre %.3f %.3f %.3f.",
+                 "bright areas share %.4f (log picture %.3f, log scene %.3f); scene centre %.3f %.3f %.3f; scatter %.4f.",
                  frame, p, k[2], k[2] > 0 ? k[0] / k[2] : 0.0f, k[2] > 0 ? k[1] / k[2] : 0.0f, kh[2],
-                 kh[2] > 0 ? kh[0] / kh[2] : 0.0f, kh[2] > 0 ? kh[1] / kh[2] : 0.0f, sc[0], sc[1], sc[2]);
+                 kh[2] > 0 ? kh[0] / kh[2] : 0.0f, kh[2] > 0 ? kh[1] / kh[2] : 0.0f, sc[0], sc[1], sc[2],
+                 k[2] > 0 ? std::sqrt(std::max(0.0f, k[3] / k[2] - (k[0] - k[1]) / k[2] * ((k[0] - k[1]) / k[2]))) : 0.0f);
     }
     log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
@@ -772,6 +776,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
 
+    if (g_settings.scene_copy_at_present && g_settings.mode == MODE_SCENE) copy_scene();
     ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view() : nullptr;
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
     if (!draw_output(s, scene, g_settings.mode)) return back->Release(), false;
@@ -905,7 +910,18 @@ void skip_cutscene() {
 }
 
 /* Called after each frame we show, on the thread that presents. */
+/* In test mode, turn the camera slowly with mouse movement while a game runs, so frames differ. */
+void turn_camera() {
+    if (!started_at || !g_out.window || GetForegroundWindow() != GetAncestor(g_out.window, GA_ROOT)) return;
+    INPUT in = {};
+    in.type = INPUT_MOUSE;
+    in.mi.dx = 6;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    SendInput(1, &in, sizeof in);
+}
+
 void after_frame() {
+    if (g_settings.test_start_new_game) turn_camera();
     if (exiting) return;
     if (g_settings.test_start_new_game && !started_at) {
         if (!*(volatile bool *)kMenuActive) {
@@ -1160,7 +1176,7 @@ int seen_count = 0;
 
 extern "C" void __cdecl composite_begin(unsigned char *) {
     composite_calls_left = 16;
-    copy_scene();
+    if (!g_settings.scene_copy_at_present) copy_scene();
 }
 
 typedef void(__fastcall *SetTextureFn)(void *, void *, const char *, IDirect3DBaseTexture9 *);
