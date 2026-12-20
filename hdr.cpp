@@ -51,6 +51,7 @@ struct Settings {
     int mode = 1; // 1: highlights from Proper Shaders' scene; 0: expand the SDR picture
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
+    bool debug_fake_scene = false; // use the finished frame as the scene, to test the scene path without Proper Shaders
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
     float highlight_power = 4.0f;
@@ -74,6 +75,7 @@ void read_settings() {
     if (g_settings.peak_nits < g_settings.paper_white_nits) g_settings.peak_nits = g_settings.paper_white_nits;
     g_settings.test_start_new_game = GetPrivateProfileIntA("Test", "StartNewGame", 0, ini) != 0;
     g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
+    g_settings.debug_fake_scene = GetPrivateProfileIntA("Test", "FakeScene", 0, ini) != 0;
 }
 
 const char kShader[] = R"(
@@ -117,6 +119,7 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float gain;
     float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
     float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
     if (use_scene > 0.5 && has_scene > 0.5 && a.z > 1e-6) {
         // Real HDR: Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones
         // and the bright areas below white, continued past white. A bright pixel shows as bright as that curve says,
@@ -325,6 +328,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     D3D11_SAMPLER_DESC sampler = {};
     sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler.MaxLOD = D3D11_FLOAT32_MAX; // the ratios are read from the last mip level
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
     buffer.ByteWidth = 32;
@@ -608,8 +612,8 @@ extern DWORD log_from;
 
 
 /* Draws the HDR output of source s into the swap chain's buffer, with the highlights from the scene (mode 1) or by
- * expanding the SDR picture (mode 0). */
-bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
+ * expanding the SDR picture (mode 0). With measure false, the ratios measured for this frame are used again. */
+bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool measure = true) {
     ID3D11Texture2D *target = nullptr;
     HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
     if (FAILED(hr)) return fail("getting the swap chain buffer", hr), false;
@@ -637,7 +641,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
     g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
     g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
     g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
-    if (scene) {
+    if (scene && measure) {
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
         ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
@@ -704,6 +708,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     }
 
     ID3D11ShaderResourceView *scene = g_out.ratio_view ? scene_view() : nullptr;
+    if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
     if (!draw_output(s, scene, g_settings.mode)) return back->Release(), false;
     if (reporting) report(frame, s, back, override);
     if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
@@ -776,6 +781,12 @@ void save_picture(const char *path, float white_nits) {
                 }
                 std::free(line);
                 std::fclose(f);
+                double sum = 0;
+                for (UINT y = 0; y < td.Height; y += 8) {
+                    const unsigned short *src = (const unsigned short *)((const char *)m.pData + (size_t)y * m.RowPitch);
+                    for (UINT x = 0; x < td.Width; x += 8) sum += half_to_float(src[x * 4 + 1]);
+                }
+                log_line("Test: %s, sum of green %.1f.", path, sum);
             }
             g_out.ctx->Unmap(staging, 0);
         }
@@ -856,7 +867,7 @@ void after_frame() {
         return;
     }
     if (!started_at) started_at = GetTickCount();
-    skip_cutscene();
+    if (g_settings.test_start_new_game) skip_cutscene();
 }
 
 /* Called with the HDR output drawn and not yet presented: a flip swap chain discards the buffer's content at Present.
@@ -876,13 +887,45 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
     static const char *const names[2][2] = {{"AppRecipes.HdrOutput.test-expand.bmp", "AppRecipes.HdrOutput.test-expand-peak.bmp"},
                                             {"AppRecipes.HdrOutput.test-scene.bmp", "AppRecipes.HdrOutput.test-scene-peak.bmp"}};
     ID3D11ShaderResourceView *scene = scene_view();
+    if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
+    {
+        /* What the output shader reads from the constant buffer and the ratio textures, drawn as colour. */
+        draw_output(s, scene, 2, false);
+        ID3D11Texture2D *target = nullptr, *one = nullptr;
+        if (SUCCEEDED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) {
+            D3D11_TEXTURE2D_DESC td;
+            target->GetDesc(&td);
+            D3D11_TEXTURE2D_DESC od = {};
+            od.Width = od.Height = od.MipLevels = od.ArraySize = 1;
+            od.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            od.SampleDesc.Count = 1;
+            od.Usage = D3D11_USAGE_STAGING;
+            od.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&od, nullptr, &one))) {
+                D3D11_BOX box = {td.Width / 2, td.Height / 2, 0, td.Width / 2 + 1, td.Height / 2 + 1, 1};
+                g_out.ctx->CopySubresourceRegion(one, 0, 0, 0, 0, target, 0, &box);
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(g_out.ctx->Map(one, 0, D3D11_MAP_READ, 0, &m))) {
+                    const unsigned short *h = (const unsigned short *)m.pData;
+                    log_line("Test: the shader reads midtone share %.3f, bright share %.4f, has scene %.1f, mode %.1f.",
+                             half_to_float(h[0]), half_to_float(h[1]), half_to_float(h[2]), half_to_float(h[3]));
+                    g_out.ctx->Unmap(one, 0);
+                }
+            }
+        }
+        release(one);
+        release(target);
+        draw_output(s, scene, g_settings.mode, false);
+    }
     for (int mode = 0; mode < 2; mode++) {
-        if (mode != g_settings.mode) draw_output(s, scene, mode);
+        if (mode != g_settings.mode) draw_output(s, scene, mode, false);
+        log_line("Test: picture of mode %d, scene %p, ratio views %p %p, ratio mips %u.", mode, (void *)scene, (void *)g_out.ratio_view,
+                 (void *)g_out.ratio_high_view, g_out.ratio_mips);
         std::strcpy(path + n, names[mode][0]);
         save_picture(path, g_settings.paper_white_nits);
         std::strcpy(path + n, names[mode][1]);
         save_picture(path, g_settings.peak_nits);
-        if (mode != g_settings.mode) draw_output(s, scene, g_settings.mode);
+        if (mode != g_settings.mode) draw_output(s, scene, g_settings.mode, false);
     }
     log_line("Test: wrote the report and the picture; closing the game.");
     TerminateProcess(GetCurrentProcess(), 0);
@@ -1301,6 +1344,16 @@ void install() {
 
 } // namespace
 
+/* In test mode: log where a crash happened, relative to this module. */
+HMODULE g_self;
+LONG WINAPI log_crash(EXCEPTION_POINTERS *e) {
+    unsigned char *at = (unsigned char *)e->ExceptionRecord->ExceptionAddress;
+    if (e->ExceptionRecord->ExceptionCode < 0xC0000000) return EXCEPTION_CONTINUE_SEARCH;
+    log_line("Crash 0x%08lX at %p (this module +0x%lX), reading/writing %p.", (unsigned long)e->ExceptionRecord->ExceptionCode, (void *)at,
+             (unsigned long)(at - (unsigned char *)g_self), (void *)e->ExceptionRecord->ExceptionInformation[1]);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(self);
@@ -1310,6 +1363,8 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
         g_main_thread = GetCurrentThreadId();
+        g_self = self;
+        if (g_settings.test_exit_after_seconds > 0) AddVectoredExceptionHandler(0, log_crash);
         InitializeCriticalSection(&g_scene.lock);
         if (g_settings.test_start_new_game) CloseHandle(CreateThread(nullptr, 0, test::skip_videos, nullptr, 0, nullptr));
         InitializeCriticalSection(&g_originals_lock);
