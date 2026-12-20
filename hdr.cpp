@@ -29,6 +29,9 @@
 
 namespace {
 
+const int kSceneRing = 7;    // scenes kept: the current one and up to 6 older
+const int kPictureRing = 3;  // pictures kept: the current one and up to 2 older
+
 char g_dir[MAX_PATH];
 DWORD g_main_thread;
 char g_log[MAX_PATH];
@@ -54,7 +57,7 @@ struct Settings {
     int mode = 1; // MODE_SCENE, MODE_STRETCH or MODE_OFF
     int toggle_key = VK_F9;
     bool scene_copy_at_present = false; // copy the scene when the frame is shown, not at the start of Composite
-    int scene_offset = 0;               // frames the scene is older (1, 2) or newer (-1) than the picture shown
+    int scene_offset = 0;               // frames the scene is older (1 to 6) or the picture older (-1, -2)
     int align_key = VK_F10;
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
@@ -81,7 +84,7 @@ void read_settings() {
     g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
     char offset[16];
     GetPrivateProfileStringA("HDR", "SceneOffset", "0", offset, sizeof offset, ini);
-    g_settings.scene_offset = std::clamp(std::atoi(offset), -1, 2);
+    g_settings.scene_offset = std::clamp(std::atoi(offset), -(kPictureRing - 1), kSceneRing - 1);
     g_settings.align_key = (int)GetPrivateProfileIntA("HDR", "AlignKey", VK_F10, ini);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
@@ -438,10 +441,10 @@ struct Scene {
     volatile bool copied = false, failed = false;
     ID3D11Texture2D *tex11 = nullptr;
     ID3D11ShaderResourceView *view = nullptr;
-    /* The last three scenes. With Proper Shaders' upscaler on, the picture shown and the scene can be from different
+    /* The last kSceneRing scenes. With Proper Shaders' upscaler on, the picture shown and the scene can be from different
      * frames; SceneOffset (or the align key) chooses which scene goes with the picture. */
-    ID3D11Texture2D *ring[3] = {};
-    ID3D11ShaderResourceView *ring_view[3] = {};
+    ID3D11Texture2D *ring[kSceneRing] = {};
+    ID3D11ShaderResourceView *ring_view[kSceneRing] = {};
     volatile LONG copies = 0;
     LONG ringed = 0;
     CRITICAL_SECTION lock;
@@ -525,13 +528,13 @@ ID3D11ShaderResourceView *scene_view() {
     view = g_scene.view;
     const int delay = g_settings.scene_offset > 0 ? g_settings.scene_offset : 0;
     if (view) {
-        const int slots = 3;
+        const int slots = kSceneRing;
         D3D11_TEXTURE2D_DESC d;
         g_scene.tex11->GetDesc(&d);
         D3D11_TEXTURE2D_DESC rd = {};
         if (g_scene.ring[0]) g_scene.ring[0]->GetDesc(&rd);
         if (!g_scene.ring[0] || rd.Width != d.Width || rd.Height != d.Height) {
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < kSceneRing; i++) {
                 release(g_scene.ring_view[i]);
                 release(g_scene.ring[i]);
             }
@@ -782,13 +785,18 @@ void check_align_key() {
     if (down == was_down) return;
     was_down = down;
     if (!down || !g_out.window || GetForegroundWindow() != GetAncestor(g_out.window, GA_ROOT)) return;
-    static const int order[4] = {0, 1, 2, -1};
-    int i = 0;
-    while (i < 4 && order[i] != g_settings.scene_offset) i++;
-    g_settings.scene_offset = order[(i + 1) % 4];
-    static const char *const names[4] = {"HDR alignment: picture and scene of the same frame", "HDR alignment: scene 1 frame older",
-                                         "HDR alignment: scene 2 frames older", "HDR alignment: picture 1 frame older"};
-    tell(names[(i + 1) % 4]);
+    const int lowest = -(kPictureRing - 1), highest = kSceneRing - 1, count = highest - lowest + 1;
+    int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? -1 : 1;
+    g_settings.scene_offset = lowest + ((g_settings.scene_offset - lowest + step + count) % count);
+    char text[96];
+    if (g_settings.scene_offset == 0) std::snprintf(text, sizeof text, "HDR alignment 0: picture and scene of the same frame");
+    else if (g_settings.scene_offset > 0)
+        std::snprintf(text, sizeof text, "HDR alignment %d: scene %d frame%s older", g_settings.scene_offset, g_settings.scene_offset,
+                      g_settings.scene_offset > 1 ? "s" : "");
+    else
+        std::snprintf(text, sizeof text, "HDR alignment %d: picture %d frame%s older", g_settings.scene_offset, -g_settings.scene_offset,
+                      g_settings.scene_offset < -1 ? "s" : "");
+    tell(text);
 }
 
 void check_toggle_key() {
@@ -838,30 +846,31 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_settings.scene_copy_at_present && g_settings.mode == MODE_SCENE) copy_scene();
     ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view() : nullptr;
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
-    /* With SceneOffset -1 the picture is a frame older than the scene: we show the
-     * previous picture with the current scene. The last picture is kept for that. */
+    /* With a negative SceneOffset the picture is older than the scene: we show an older picture with the current
+     * scene. The last kPictureRing pictures are kept for that. */
     ID3D11ShaderResourceView *frame_view = s.shared_view;
     if (g_settings.mode == MODE_SCENE && scene && s.shared11) {
-        static ID3D11Texture2D *previous = nullptr;
-        static ID3D11ShaderResourceView *previous_view = nullptr;
-        static ID3D11Texture2D *held = nullptr;
-        static ID3D11ShaderResourceView *held_view = nullptr;
+        static ID3D11Texture2D *pictures[kPictureRing] = {};
+        static ID3D11ShaderResourceView *picture_views[kPictureRing] = {};
+        static unsigned written = 0;
         D3D11_TEXTURE2D_DESC d, pd = {};
         s.shared11->GetDesc(&d);
-        if (previous) previous->GetDesc(&pd);
-        if (!previous || pd.Width != d.Width || pd.Height != d.Height) {
-            release(previous_view), release(previous), release(held_view), release(held);
+        if (pictures[0]) pictures[0]->GetDesc(&pd);
+        if (!pictures[0] || pd.Width != d.Width || pd.Height != d.Height) {
+            for (int i = 0; i < kPictureRing; i++) release(picture_views[i]), release(pictures[i]);
             d.MiscFlags = 0;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &previous))) g_out.dev11->CreateShaderResourceView(previous, nullptr, &previous_view);
-            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &held))) g_out.dev11->CreateShaderResourceView(held, nullptr, &held_view);
-            if (previous) g_out.ctx->CopyResource(previous, s.shared11);
+            for (int i = 0; i < kPictureRing; i++)
+                if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &pictures[i]))) {
+                    g_out.dev11->CreateShaderResourceView(pictures[i], nullptr, &picture_views[i]);
+                    g_out.ctx->CopyResource(pictures[i], s.shared11);
+                }
         }
-        if (previous_view && held_view) {
-            /* held: last frame's picture; previous becomes this frame's, for the next frame. */
-            g_out.ctx->CopyResource(held, previous);
-            g_out.ctx->CopyResource(previous, s.shared11);
-            if (g_settings.scene_offset < 0) frame_view = held_view;
+        if (picture_views[kPictureRing - 1]) {
+            written++;
+            g_out.ctx->CopyResource(pictures[written % kPictureRing], s.shared11);
+            if (g_settings.scene_offset < 0)
+                frame_view = picture_views[(written + kPictureRing * 4 + g_settings.scene_offset) % kPictureRing];
         }
     }
     if (!draw_output(s, scene, g_settings.mode, true, frame_view)) return back->Release(), false;
