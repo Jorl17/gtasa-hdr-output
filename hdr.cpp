@@ -484,6 +484,8 @@ namespace test {
 const uintptr_t kMenuManager = 0xBA6748;           // FrontEndMenuManager
 const uintptr_t kMenuActive = kMenuManager + 0x5C; // CMenuManager::m_bMenuActive
 const uintptr_t kMissionPackGame = 0xB72910;       // CGame::bMissionPackGame
+const uintptr_t kGameState = 0xC8D4C0;             // gGameState
+enum { STATE_PLAYING_LOGO = 2, STATE_TITLE = 3, STATE_PLAYING_INTRO = 4, STATE_FRONTEND_LOADING = 5 };
 const uintptr_t kDoSettingsBeforeStartingAGame = 0x573330;
 const unsigned char kDoSettingsStart[] = {0x56, 0x8b, 0xf1, 0x57, 0x33, 0xc0, 0xb9, 0x0e, 0x00, 0x00, 0x00, 0xbf, 0x58, 0x8e, 0xb7, 0x00};
 
@@ -537,6 +539,19 @@ void save_picture(const char *path) {
     }
     release(staging);
     release(target);
+}
+
+/* While a video plays, move the game on as a key press does: from the logo video to the title, and from the title
+ * video to loading the menu. The main loop starts the next state, and shuts the video player down. */
+DWORD WINAPI skip_videos(LPVOID) {
+    for (int i = 0; i < 20 * 120; i++) {
+        volatile int *state = (volatile int *)kGameState;
+        if (*state == STATE_PLAYING_LOGO) *state = STATE_TITLE;
+        else if (*state == STATE_PLAYING_INTRO) *state = STATE_FRONTEND_LOADING;
+        else if (*state > STATE_FRONTEND_LOADING) return 0;
+        Sleep(50);
+    }
+    return 0;
 }
 
 /* Called after each frame we show, on the thread that presents. */
@@ -845,6 +860,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
         g_main_thread = GetCurrentThreadId();
+        if (g_settings.test_start_new_game) CloseHandle(CreateThread(nullptr, 0, test::skip_videos, nullptr, 0, nullptr));
         InitializeCriticalSection(&g_originals_lock);
         if (g_settings.enabled) install();
         else log_line("HDR output off (Enabled = 0).");
