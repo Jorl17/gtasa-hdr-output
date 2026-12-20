@@ -379,24 +379,60 @@ HRESULT STDMETHODCALLTYPE create_device_ex_hook(IDirect3D9Ex *d3d, UINT adapter,
     return hr;
 }
 
-void install() {
-    IDirect3D9Ex *ex = nullptr;
-    if (SUCCEEDED(Direct3DCreate9Ex(D3D_SDK_VERSION, &ex))) {
-        void **vt = *(void ***)ex;
-        if (void *old = patch(vt, VT_CREATE_DEVICE_EX, (void *)create_device_ex_hook)) g_create_device_ex = (CreateDeviceExFn)old;
-        ex->Release();
-    }
-    if (IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION)) {
-        void **vt = *(void ***)d3d;
-        if (void *old = patch(vt, VT_CREATE_DEVICE, (void *)create_device_hook)) g_create_device = (CreateDeviceFn)old;
-        d3d->Release();
-    }
-    log_line("Waiting for the Direct3D 9 device.");
+/* We hook the d3d9.dll exports Direct3DCreate9 and Direct3DCreate9Ex, and the CreateDevice and CreateDeviceEx of the
+ * objects they return. Both exports begin with the hot-patch prologue "mov edi, edi; push ebp; mov ebp, esp", which
+ * we move into a trampoline. We create no Direct3D object of our own: done from a thread at load, that hung the game
+ * together with Proper Shaders' own Direct3D 9 hooks. */
+typedef IDirect3D9 *(WINAPI *Create9Fn)(UINT);
+typedef HRESULT(WINAPI *Create9ExFn)(UINT, IDirect3D9Ex **);
+Create9Fn g_create9;
+Create9ExFn g_create9ex;
+
+IDirect3D9 *WINAPI create9_hook(UINT version) {
+    IDirect3D9 *d3d = g_create9(version);
+    if (d3d)
+        if (void *old = patch(*(void ***)d3d, VT_CREATE_DEVICE, (void *)create_device_hook)) g_create_device = (CreateDeviceFn)old;
+    return d3d;
 }
 
-DWORD WINAPI start(LPVOID) {
-    install();
-    return 0;
+HRESULT WINAPI create9ex_hook(UINT version, IDirect3D9Ex **out) {
+    HRESULT hr = g_create9ex(version, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        void **vt = *(void ***)*out;
+        if (void *old = patch(vt, VT_CREATE_DEVICE_EX, (void *)create_device_ex_hook)) g_create_device_ex = (CreateDeviceExFn)old;
+        if (void *old = patch(vt, VT_CREATE_DEVICE, (void *)create_device_hook)) g_create_device = (CreateDeviceFn)old;
+    }
+    return hr;
+}
+
+void *hook_export(HMODULE module, const char *name, void *hook) {
+    static const unsigned char kHotPatch[] = {0x8b, 0xff, 0x55, 0x8b, 0xec};
+    unsigned char *target = (unsigned char *)(void *)GetProcAddress(module, name);
+    if (!target || std::memcmp(target, kHotPatch, sizeof kHotPatch) != 0) {
+        log_line("HDR output off: %s in d3d9.dll does not start as expected.", name);
+        return nullptr;
+    }
+    unsigned char *tramp = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return nullptr;
+    std::memcpy(tramp, target, sizeof kHotPatch);
+    tramp[5] = 0xe9;
+    *(int *)(tramp + 6) = (int)((target + 5) - (tramp + 10));
+    DWORD old;
+    VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &old);
+    target[0] = 0xe9;
+    *(int *)(target + 1) = (int)((unsigned char *)hook - (target + 5));
+    VirtualProtect(target, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    return tramp;
+}
+
+void install() {
+    HMODULE d3d9 = GetModuleHandleA("d3d9.dll");
+    if (!d3d9) d3d9 = LoadLibraryA("d3d9.dll");
+    if (!d3d9) return log_line("HDR output off: d3d9.dll did not load.");
+    g_create9 = (Create9Fn)hook_export(d3d9, "Direct3DCreate9", (void *)create9_hook);
+    g_create9ex = (Create9ExFn)hook_export(d3d9, "Direct3DCreate9Ex", (void *)create9ex_hook);
+    log_line("Waiting for the Direct3D 9 device.");
 }
 
 } // namespace
@@ -409,7 +445,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         g_dir[n] = 0;
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
-        if (g_settings.enabled) CloseHandle(CreateThread(nullptr, 0, start, nullptr, 0, nullptr));
+        if (g_settings.enabled) install();
         else log_line("HDR output off (Enabled = 0).");
     }
     return TRUE;
