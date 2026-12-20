@@ -738,10 +738,14 @@ void log_brightness() {
     static FILE *csv = nullptr;
     static LARGE_INTEGER start;
     if (!csv) {
-        char path[MAX_PATH];
-        std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.brightness.csv", g_dir);
-        csv = std::fopen(path, "w");
-        if (!csv) return;
+        /* In the game folder: ModLoader does not allow new files in the folders of mods. */
+        csv = std::fopen("AppRecipes.HdrOutput.brightness.csv", "w");
+        if (!csv) {
+            static bool told = false;
+            if (!told) log_line("Brightness log: could not create AppRecipes.HdrOutput.brightness.csv in the game folder.");
+            told = true;
+            return;
+        }
         std::fprintf(csv, "seconds,game_time,x,y,z,mark,picture,scene,fit_log_c,fit_p\n");
         QueryPerformanceCounter(&start);
         D3D11_TEXTURE2D_DESC d = {};
@@ -788,9 +792,9 @@ void log_brightness() {
                 std::memcpy(pos, (const void *)(matrix + 0x30), sizeof pos);
         }
     }
-    /* F11 marks the frame where the player saw a jump in brightness. */
+    /* Insert marks the frame where the player saw a jump in brightness. */
     static bool was_down = false;
-    bool down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
     bool mark = down && !was_down;
     was_down = down;
     if (mark) tell("Brightness log: marked");
