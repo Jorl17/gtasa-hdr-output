@@ -83,7 +83,7 @@ void read_settings() {
     g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
     g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
     char offset[16];
-    GetPrivateProfileStringA("HDR", "SceneOffset", "0", offset, sizeof offset, ini);
+    GetPrivateProfileStringA("HDR", "SceneOffset", "2", offset, sizeof offset, ini);
     g_settings.scene_offset = std::clamp(std::atoi(offset), -(kPictureRing - 1), kSceneRing - 1);
     g_settings.align_key = (int)GetPrivateProfileIntA("HDR", "AlignKey", VK_F10, ini);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
