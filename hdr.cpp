@@ -48,6 +48,7 @@ void log_line(const char *format, ...) {
 
 struct Settings {
     bool enabled = true;
+    int mode = 1; // 1: highlights from Proper Shaders' scene; 0: expand the SDR picture
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     float paper_white_nits = 203.0f;
@@ -66,6 +67,7 @@ void read_settings() {
     char ini[MAX_PATH];
     std::snprintf(ini, sizeof ini, "%sAppRecipes.HdrOutput.ini", g_dir);
     g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
+    g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
@@ -77,9 +79,9 @@ void read_settings() {
 const char kShader[] = R"(
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> scene : register(t1);
-Texture2D<float2> ratio : register(t2);
+Texture2D<float4> ratio : register(t2);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float3 pad; };
+cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float2 pad; };
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -92,12 +94,15 @@ float3 srgb_to_linear(float3 c) {
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-// For the exposure: in the midtones, how bright the finished picture is per unit of Proper Shaders' scene.
-float2 ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+// How bright the finished picture is per unit of Proper Shaders' scene: in the midtones (x, y) and in the bright areas
+// just below white (z, w), each as the sum of ratios and the share of pixels.
+float4 ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
     float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
+    float r = ys / max(yh, 1e-4);
     float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
-    return float2(m * ys / max(yh, 1e-4), m);
+    float h = (ys > 0.7 && ys < 0.97 && yh > 1e-4) ? 1.0 : 0.0;
+    return float4(m * r, m, h * r, h);
 }
 
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -105,13 +110,14 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float ys = luma(c);
     float top = peak / paper;
     float gain;
-    float2 a = ratio.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
-    if (has_scene > 0.5 && a.y > 1e-6) {
-        // Real HDR: the scene's own brightness, at the exposure of the finished picture, decides how far a highlight
-        // rises above paper white. Midtones and colours stay as Proper Shaders made them.
-        float k = a.x / a.y;
+    float4 a = ratio.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    if (use_scene > 0.5 && has_scene > 0.5 && (a.w > 1e-6 || a.y > 1e-6)) {
+        // Real HDR: Proper Shaders squeezes the scene's highlights into white. We take the ratio of picture to scene in
+        // the areas just below white (else in the midtones) as the anchor, and raise a bright pixel by how far its
+        // scene brightness goes beyond that, up to the peak. Midtones and colours stay as Proper Shaders made them.
+        float k = a.w > 1e-6 ? a.z / a.w : a.x / a.y;
         float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0)) * k;
-        float w = smoothstep(0.35, 0.85, ys);
+        float w = smoothstep(0.6, 0.95, ys);
         gain = lerp(1.0, clamp(yh / max(ys, 1e-4), 1.0, top), w);
     } else {
         // Stage 1: expand the SDR picture.
@@ -284,7 +290,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
         rd.Height = 128;
         rd.MipLevels = 0;
         rd.ArraySize = 1;
-        rd.Format = DXGI_FORMAT_R32G32_FLOAT;
+        rd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         rd.SampleDesc.Count = 1;
         rd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         rd.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
@@ -541,9 +547,9 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
     release(staging);
     release(target);
     if (g_scene.view && g_out.ratio) {
-        float k[2] = {}, sc[4] = {};
+        float k[4] = {}, sc[4] = {};
         D3D11_TEXTURE2D_DESC kd = sd;
-        kd.Format = DXGI_FORMAT_R32G32_FLOAT;
+        kd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         UINT last = g_out.ratio_mips - 1;
         if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
             g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_out.ratio, last, nullptr);
@@ -566,8 +572,8 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
             }
             release(staging);
         }
-        log_line("Frame %d: real HDR: exposure %.4f (midtone share %.3f), scene centre %.3f %.3f %.3f.", frame,
-                 k[1] > 0 ? k[0] / k[1] : 0.0f, k[1], sc[0], sc[1], sc[2]);
+        log_line("Frame %d: real HDR: ratio in the midtones %.4f (share %.3f), just below white %.4f (share %.4f); scene centre %.3f %.3f %.3f.",
+                 frame, k[1] > 0 ? k[0] / k[1] : 0.0f, k[1], k[3] > 0 ? k[2] / k[3] : 0.0f, k[3], sc[0], sc[1], sc[2]);
     }
     log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
@@ -577,6 +583,61 @@ namespace probe {
 extern DWORD log_from;
 }
 
+
+/* Draws the HDR output of source s into the swap chain's buffer, with the highlights from the scene (mode 1) or by
+ * expanding the SDR picture (mode 0). */
+bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
+    ID3D11Texture2D *target = nullptr;
+    HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
+    if (FAILED(hr)) return fail("getting the swap chain buffer", hr), false;
+    ID3D11RenderTargetView *rtv = nullptr;
+    hr = g_out.dev11->CreateRenderTargetView(target, nullptr, &rtv);
+    D3D11_TEXTURE2D_DESC td;
+    target->GetDesc(&td);
+    target->Release();
+    if (FAILED(hr)) return fail("creating the render target view", hr), false;
+
+    D3D11_MAPPED_SUBRESOURCE mapped;
+    if (SUCCEEDED(g_out.ctx->Map(g_out.tone, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        float *tone = (float *)mapped.pData;
+        tone[0] = g_settings.paper_white_nits / 80.0f;
+        tone[1] = g_settings.peak_nits / 80.0f;
+        tone[2] = g_settings.highlight_power;
+        tone[3] = scene ? 1.0f : 0.0f;
+        tone[4] = (float)(g_out.ratio_mips ? g_out.ratio_mips - 1 : 0);
+        tone[5] = (float)mode;
+        tone[6] = tone[7] = 0.0f;
+        g_out.ctx->Unmap(g_out.tone, 0);
+    }
+    g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_out.ctx->IASetInputLayout(nullptr);
+    g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
+    g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
+    g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
+    if (scene) {
+        /* The ratios of the finished picture to the scene, averaged down to one pixel. */
+        D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
+        ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
+        g_out.ctx->OMSetRenderTargets(1, &g_out.ratio_rtv, nullptr);
+        g_out.ctx->RSSetViewports(1, &rvp);
+        g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
+        g_out.ctx->PSSetShaderResources(0, 2, inputs);
+        g_out.ctx->Draw(3, 0);
+        g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_out.ctx->GenerateMips(g_out.ratio_view);
+    }
+    D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
+    g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
+    g_out.ctx->RSSetViewports(1, &vp);
+    g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
+    ID3D11ShaderResourceView *inputs[3] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr};
+    g_out.ctx->PSSetShaderResources(0, 3, inputs);
+    g_out.ctx->Draw(3, 0);
+    ID3D11ShaderResourceView *none[3] = {};
+    g_out.ctx->PSSetShaderResources(0, 3, none);
+    rtv->Release();
+    return true;
+}
 
 namespace test {
 void after_frame();
@@ -616,55 +677,8 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
 
-    ID3D11Texture2D *target = nullptr;
-    hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
-    if (FAILED(hr)) return fail("getting the swap chain buffer", hr), false;
-    ID3D11RenderTargetView *rtv = nullptr;
-    hr = g_out.dev11->CreateRenderTargetView(target, nullptr, &rtv);
-    D3D11_TEXTURE2D_DESC td;
-    target->GetDesc(&td);
-    target->Release();
-    if (FAILED(hr)) return fail("creating the render target view", hr), false;
-
     ID3D11ShaderResourceView *scene = g_out.ratio_view ? scene_view() : nullptr;
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    if (SUCCEEDED(g_out.ctx->Map(g_out.tone, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        float *tone = (float *)mapped.pData;
-        tone[0] = g_settings.paper_white_nits / 80.0f;
-        tone[1] = g_settings.peak_nits / 80.0f;
-        tone[2] = g_settings.highlight_power;
-        tone[3] = scene ? 1.0f : 0.0f;
-        tone[4] = (float)(g_out.ratio_mips ? g_out.ratio_mips - 1 : 0);
-        tone[5] = tone[6] = tone[7] = 0.0f;
-        g_out.ctx->Unmap(g_out.tone, 0);
-    }
-    g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    g_out.ctx->IASetInputLayout(nullptr);
-    g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
-    g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
-    g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
-    if (scene) {
-        /* The exposure: the average midtone ratio of the finished picture to the scene, down to one pixel. */
-        D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
-        ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
-        g_out.ctx->OMSetRenderTargets(1, &g_out.ratio_rtv, nullptr);
-        g_out.ctx->RSSetViewports(1, &rvp);
-        g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
-        g_out.ctx->PSSetShaderResources(0, 2, inputs);
-        g_out.ctx->Draw(3, 0);
-        g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        g_out.ctx->GenerateMips(g_out.ratio_view);
-    }
-    D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
-    g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
-    g_out.ctx->RSSetViewports(1, &vp);
-    g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    ID3D11ShaderResourceView *inputs[3] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr};
-    g_out.ctx->PSSetShaderResources(0, 3, inputs);
-    g_out.ctx->Draw(3, 0);
-    ID3D11ShaderResourceView *none[3] = {};
-    g_out.ctx->PSSetShaderResources(0, 3, none);
-    rtv->Release();
+    if (!draw_output(s, scene, g_settings.mode)) return back->Release(), false;
     if (reporting) report(frame, s, back, override);
     if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
     hr = g_out.chain->Present(0, 0);
@@ -768,6 +782,26 @@ DWORD WINAPI watchdog(LPVOID) {
     return 0;
 }
 
+/* Skip a cutscene that has run for two seconds, as pressing the skip button does. On the main thread only. */
+const uintptr_t kCutsceneRunning = 0xB5F851;      // CCutsceneMgr::ms_running
+const uintptr_t kSkipCutscene = 0x5B1700;         // CCutsceneMgr::SkipCutscene
+const unsigned char kSkipCutsceneStart[] = {0xc6, 0x05, 0x40, 0xad, 0xba, 0x00, 0x00, 0xc6, 0x05, 0x54, 0xf8, 0xb5, 0x00, 0x01};
+DWORD cutscene_since = 0;
+
+void skip_cutscene() {
+    if (GetCurrentThreadId() != g_main_thread) return;
+    if (!*(volatile char *)kCutsceneRunning) {
+        cutscene_since = 0;
+        return;
+    }
+    if (!cutscene_since) cutscene_since = GetTickCount();
+    if (GetTickCount() - cutscene_since < 2000) return;
+    if (std::memcmp((const void *)kSkipCutscene, kSkipCutsceneStart, sizeof kSkipCutsceneStart) != 0) return;
+    log_line("Test: skipping a cutscene.");
+    ((void(__cdecl *)())kSkipCutscene)();
+    cutscene_since = GetTickCount() + 3000;
+}
+
 /* Called after each frame we show, on the thread that presents. */
 void after_frame() {
     if (exiting) return;
@@ -796,6 +830,7 @@ void after_frame() {
         return;
     }
     if (!started_at) started_at = GetTickCount();
+    skip_cutscene();
 }
 
 /* Called with the HDR output drawn and not yet presented: a flip swap chain discards the buffer's content at Present.
@@ -810,10 +845,19 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
     DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
     while (n > 0 && path[n - 1] != '\\') n--;
     path[n] = 0;
-    std::strncat(path, "AppRecipes.HdrOutput.test.bmp", MAX_PATH - n - 1);
-    save_picture(path, g_settings.paper_white_nits);
-    std::strcpy(path + n, "AppRecipes.HdrOutput.test-peak.bmp");
-    save_picture(path, g_settings.peak_nits);
+    /* The same frame with each way of making the highlights, each as a picture with paper white as white and one
+     * with the peak as white. */
+    static const char *const names[2][2] = {{"AppRecipes.HdrOutput.test-expand.bmp", "AppRecipes.HdrOutput.test-expand-peak.bmp"},
+                                            {"AppRecipes.HdrOutput.test-scene.bmp", "AppRecipes.HdrOutput.test-scene-peak.bmp"}};
+    ID3D11ShaderResourceView *scene = scene_view();
+    for (int mode = 0; mode < 2; mode++) {
+        if (mode != g_settings.mode) draw_output(s, scene, mode);
+        std::strcpy(path + n, names[mode][0]);
+        save_picture(path, g_settings.paper_white_nits);
+        std::strcpy(path + n, names[mode][1]);
+        save_picture(path, g_settings.peak_nits);
+        if (mode != g_settings.mode) draw_output(s, scene, g_settings.mode);
+    }
     log_line("Test: wrote the report and the picture; closing the game.");
     TerminateProcess(GetCurrentProcess(), 0);
 }
