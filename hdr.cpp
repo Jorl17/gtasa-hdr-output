@@ -770,12 +770,130 @@ HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARA
     return ((ResetExFn)original(dev, VT_RESET_EX))(dev, params, mode);
 }
 
+/* Diagnostics in test mode: which textures Proper Shaders' SimulateHDR Composite pass reads. A hook at the start of
+ * that pass (ProperShaders.asi 12-26, at the "push [ebp-0x94]" before its SetRenderTarget) marks it; the next draw
+ * call on the game device logs the bound textures and the render target. */
+namespace probe {
+const DWORD kCompositeRva = 0xb2714;
+const unsigned char kCompositeCode[] = {0xff, 0xb5, 0x6c, 0xff, 0xff, 0xff};
+volatile bool in_composite = false;
+int logged = 0;
+IDirect3DDevice9 *game_device = nullptr;
+
+extern "C" void __cdecl composite_begin(unsigned char *ebp) {
+    (void)ebp;
+    in_composite = true;
+}
+
+void describe(const char *what, IDirect3DBaseTexture9 *base) {
+    if (!base) return;
+    IDirect3DTexture9 *t = nullptr;
+    if (SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&t))) {
+        D3DSURFACE_DESC d;
+        t->GetLevelDesc(0, &d);
+        log_line("Composite: %s %p %ux%u format %d usage 0x%lX", what, (void *)t, d.Width, d.Height, (int)d.Format, (unsigned long)d.Usage);
+        t->Release();
+    } else {
+        log_line("Composite: %s %p (not a 2D texture)", what, (void *)base);
+    }
+}
+
+void on_draw(IDirect3DDevice9 *dev) {
+    if (!in_composite || dev != game_device) return;
+    in_composite = false;
+    if (++logged > 3 && logged % 600 != 0) return;
+    IDirect3DSurface9 *rt = nullptr;
+    if (SUCCEEDED(dev->GetRenderTarget(0, &rt))) {
+        D3DSURFACE_DESC d;
+        rt->GetDesc(&d);
+        log_line("Composite draw %d: render target %p %ux%u format %d", logged, (void *)rt, d.Width, d.Height, (int)d.Format);
+        rt->Release();
+    }
+    for (DWORD stage = 0; stage < 8; stage++) {
+        IDirect3DBaseTexture9 *t = nullptr;
+        if (SUCCEEDED(dev->GetTexture(stage, &t)) && t) {
+            char what[32];
+            std::snprintf(what, sizeof what, "stage %lu", (unsigned long)stage);
+            describe(what, t);
+            t->Release();
+        }
+    }
+}
+
+typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
+typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT, const void *, UINT);
+void *tramp_draw, *tramp_draw_indexed, *tramp_draw_up, *tramp_draw_indexed_up;
+
+HRESULT STDMETHODCALLTYPE draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, UINT b) {
+    on_draw(d);
+    return ((DrawPrimitiveFn)tramp_draw)(d, t, a, b);
+}
+HRESULT STDMETHODCALLTYPE draw_indexed(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, INT a, UINT b, UINT c, UINT e, UINT f) {
+    on_draw(d);
+    return ((DrawIndexedPrimitiveFn)tramp_draw_indexed)(d, t, a, b, c, e, f);
+}
+HRESULT STDMETHODCALLTYPE draw_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, const void *v, UINT stride) {
+    on_draw(d);
+    return ((DrawPrimitiveUPFn)tramp_draw_up)(d, t, a, v, stride);
+}
+HRESULT STDMETHODCALLTYPE draw_indexed_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, UINT b, UINT c, const void *i, D3DFORMAT f,
+                                          const void *v, UINT stride) {
+    on_draw(d);
+    return ((DrawIndexedPrimitiveUPFn)tramp_draw_indexed_up)(d, t, a, b, c, i, f, v, stride);
+}
+
+void install(IDirect3DDevice9 *dev) {
+    if (game_device) return;
+    game_device = dev;
+    void **vt = *(void ***)dev;
+    tramp_draw = hook_code(vt[81], (void *)draw);
+    tramp_draw_indexed = hook_code(vt[82], (void *)draw_indexed);
+    tramp_draw_up = hook_code(vt[83], (void *)draw_up);
+    tramp_draw_indexed_up = hook_code(vt[84], (void *)draw_indexed_up);
+    HMODULE ps = GetModuleHandleA("ProperShaders.asi");
+    unsigned char *at = ps ? (unsigned char *)ps + kCompositeRva : nullptr;
+    if (!at || std::memcmp(at, kCompositeCode, sizeof kCompositeCode) != 0)
+        return log_line("Probe: the Composite pass of ProperShaders.asi is not where we expect it.");
+    /* pushad; pushfd; push ebp; call composite_begin; add esp, 4; popfd; popad; push [ebp-0x94]; jmp back */
+    unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    unsigned char *p = stub;
+    *p++ = 0x60;
+    *p++ = 0x9c;
+    *p++ = 0x55;
+    *p++ = 0xe8;
+    *(int *)p = (int)((unsigned char *)(void *)composite_begin - (p + 4));
+    p += 4;
+    *p++ = 0x83, *p++ = 0xc4, *p++ = 0x04;
+    *p++ = 0x9d;
+    *p++ = 0x61;
+    std::memcpy(p, kCompositeCode, sizeof kCompositeCode);
+    p += sizeof kCompositeCode;
+    *p++ = 0xe9;
+    *(int *)p = (int)((at + sizeof kCompositeCode) - (p + 4));
+    DWORD old;
+    VirtualProtect(at, sizeof kCompositeCode, PAGE_EXECUTE_READWRITE, &old);
+    at[0] = 0xe9;
+    *(int *)(at + 1) = (int)(stub - (at + 5));
+    at[5] = 0x90;
+    VirtualProtect(at, sizeof kCompositeCode, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, sizeof kCompositeCode);
+    log_line("Probe: watching the Composite pass of SimulateHDR.");
+}
+} // namespace probe
+
 void hook_device(IDirect3DDevice9 *dev) {
     void **vt = *(void ***)dev;
     static void *const present_hooks[2] = {(void *)present_code_hook<0>, (void *)present_code_hook<1>};
     static void *const reset_hooks[2] = {(void *)reset_code_hook<0>, (void *)reset_code_hook<1>};
     hook_in_code(g_present_code, vt[VT_PRESENT], present_hooks, "Present");
     hook_in_code(g_reset_code, vt[VT_RESET], reset_hooks, "Reset");
+    if (g_settings.test_start_new_game) {
+        IDirect3DDevice9Ex *probe_ex = nullptr;
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&probe_ex))) probe_ex->Release();
+        else probe::install(dev);
+    }
     patch(vt, VT_CREATE_ADDITIONAL_SWAPCHAIN, (void *)create_additional_swapchain_hook);
     IDirect3DSwapChain9 *chain = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &chain))) {
