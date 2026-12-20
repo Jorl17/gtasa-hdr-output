@@ -391,7 +391,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     hr = dev9->StretchRect(back, nullptr, g_out.shared9_surface, nullptr, D3DTEXF_NONE);
     static int frame = 0;
     frame++;
-    bool reporting = frame == 1 || frame == 60 || frame == 600;
+    bool reporting = frame == 1 || frame == 60 || frame % 1200 == 0;
     if (FAILED(hr)) return back->Release(), fail("StretchRect into the shared texture", hr), false;
     if (g_out.done9) {
         g_out.done9->Issue(D3DISSUE_END);
@@ -446,7 +446,7 @@ typedef HRESULT(STDMETHODCALLTYPE *ResetExFn)(IDirect3DDevice9Ex *, D3DPRESENT_P
 typedef HRESULT(STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS *, IDirect3DDevice9 **);
 typedef HRESULT(STDMETHODCALLTYPE *CreateDeviceExFn)(IDirect3D9Ex *, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS *,
                                                      D3DDISPLAYMODEEX *, IDirect3DDevice9Ex **);
-enum { VT_CREATE_TEXTURE = 23, VT_RESET = 16, VT_PRESENT = 17, VT_PRESENT_EX = 121, VT_RESET_EX = 132, VT_CREATE_DEVICE = 16, VT_CREATE_DEVICE_EX = 20 };
+enum { VT_SWAPCHAIN_PRESENT = 3, VT_CREATE_ADDITIONAL_SWAPCHAIN = 13, VT_CREATE_TEXTURE = 23, VT_RESET = 16, VT_PRESENT = 17, VT_PRESENT_EX = 121, VT_RESET_EX = 132, VT_CREATE_DEVICE = 16, VT_CREATE_DEVICE_EX = 20 };
 
 /* Plain and 9Ex objects can have different vtables, so we keep the original function for each vtable and slot, and
  * look it up from the object we are called with. */
@@ -489,6 +489,41 @@ HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *dev, const RECT *s
     return ((PresentExFn)original(dev, VT_PRESENT_EX))(dev, src, dst, window, dirty, flags);
 }
 
+/* Proper Shaders could show frames through a swap chain instead of the device. We only count those calls and log
+ * them, to see which way the game's frames go. */
+typedef HRESULT(STDMETHODCALLTYPE *SwapChainPresentFn)(IDirect3DSwapChain9 *, const RECT *, const RECT *, HWND, const RGNDATA *, DWORD);
+typedef HRESULT(STDMETHODCALLTYPE *CreateAdditionalSwapChainFn)(IDirect3DDevice9 *, D3DPRESENT_PARAMETERS *, IDirect3DSwapChain9 **);
+
+HRESULT STDMETHODCALLTYPE swapchain_present_hook(IDirect3DSwapChain9 *chain, const RECT *src, const RECT *dst, HWND window,
+                                                 const RGNDATA *dirty, DWORD flags) {
+    static int calls = 0;
+    calls++;
+    if (calls == 1 || calls % 1200 == 0) {
+        IDirect3DDevice9 *dev = nullptr;
+        chain->GetDevice(&dev);
+        D3DPRESENT_PARAMETERS pp = {};
+        chain->GetPresentParameters(&pp);
+        log_line("Swap chain Present call %d: swap chain %p of device %p (we show device %p), %ux%u, window %p, Present window %p.",
+                 calls, (void *)chain, (void *)dev, (void *)g_out.dev9, pp.BackBufferWidth, pp.BackBufferHeight,
+                 (void *)pp.hDeviceWindow, (void *)window);
+        release(dev);
+    }
+    return ((SwapChainPresentFn)original(chain, VT_SWAPCHAIN_PRESENT))(chain, src, dst, window, dirty, flags);
+}
+
+void hook_swapchain(IDirect3DSwapChain9 *chain) { patch(*(void ***)chain, VT_SWAPCHAIN_PRESENT, (void *)swapchain_present_hook); }
+
+HRESULT STDMETHODCALLTYPE create_additional_swapchain_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params,
+                                                           IDirect3DSwapChain9 **out) {
+    HRESULT hr = ((CreateAdditionalSwapChainFn)original(dev, VT_CREATE_ADDITIONAL_SWAPCHAIN))(dev, params, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        log_line("Device %p created an additional swap chain %ux%u on window %p.", (void *)dev, params->BackBufferWidth,
+                 params->BackBufferHeight, (void *)params->hDeviceWindow);
+        hook_swapchain(*out);
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
     if (dev == g_out.dev9) release_size_dependent();
     return ((ResetFn)original(dev, VT_RESET))(dev, params);
@@ -503,6 +538,12 @@ void hook_device(IDirect3DDevice9 *dev) {
     void **vt = *(void ***)dev;
     patch(vt, VT_PRESENT, (void *)present_hook);
     patch(vt, VT_RESET, (void *)reset_hook);
+    patch(vt, VT_CREATE_ADDITIONAL_SWAPCHAIN, (void *)create_additional_swapchain_hook);
+    IDirect3DSwapChain9 *chain = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &chain))) {
+        hook_swapchain(chain);
+        chain->Release();
+    }
     IDirect3DDevice9Ex *ex = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&ex))) {
         void **vtx = *(void ***)ex;
@@ -510,7 +551,9 @@ void hook_device(IDirect3DDevice9 *dev) {
         patch(vtx, VT_RESET_EX, (void *)reset_ex_hook);
         ex->Release();
     }
-    log_line("Hooked the Direct3D 9 device.");
+    D3DDEVICE_CREATION_PARAMETERS created = {};
+    dev->GetCreationParameters(&created);
+    log_line("Hooked the Direct3D 9 device %p (focus window %p).", (void *)dev, (void *)created.hFocusWindow);
 }
 
 HRESULT STDMETHODCALLTYPE create_device_hook(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
