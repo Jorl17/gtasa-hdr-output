@@ -725,14 +725,14 @@ extern DWORD log_from;
 
 
 /* With [Test] LogBrightness = 1, write one line per frame to AppRecipes.HdrOutput.brightness.csv: the time, the
- * game clock, the geometric mean brightness of the finished picture and of Proper Shaders' scene, and our fitted
- * curve (log c, p). A step in the scene comes from the lighting; a step only in the picture comes from the exposure
+ * game clock, the player position, the geometric mean brightness of the finished picture and of Proper Shaders'
+ * scene, our fitted curve (log c, p), the share of midtones and bright areas, and the time cycle and weather values
+ * that Proper Shaders' colour filter and radiosity glow follow. A step in the scene comes from the lighting; a step only in the picture comes from the exposure
  * and colour filter. The values are read back three frames later, so reading never stalls the frame. */
-void tell(const char *text);
 
 void log_brightness() {
     const int kRing = 4;
-    static ID3D11Texture2D *all[kRing] = {}, *fit[kRing] = {};
+    static ID3D11Texture2D *all[kRing] = {}, *fit[kRing] = {}, *mid[kRing] = {}, *high[kRing] = {};
     static bool filled[kRing] = {};
     static int next = 0;
     static FILE *csv = nullptr;
@@ -746,7 +746,10 @@ void log_brightness() {
             told = true;
             return;
         }
-        std::fprintf(csv, "seconds,game_time,x,y,z,mark,picture,scene,fit_log_c,fit_p\n");
+        std::fprintf(csv, "seconds,game_time,x,y,z,picture,scene,fit_log_c,fit_p,mid_share,bright_share,"
+                          "postfx1_r,postfx1_g,postfx1_b,postfx1_a,postfx2_r,postfx2_g,postfx2_b,postfx2_a,"
+                          "radiosity_limit,ambient_r,ambient_g,ambient_b,illumination,extra_colour_on,"
+                          "weather_old,weather_new,weather_blend\n");
         QueryPerformanceCounter(&start);
         D3D11_TEXTURE2D_DESC d = {};
         d.Width = d.Height = d.MipLevels = d.ArraySize = 1;
@@ -757,22 +760,27 @@ void log_brightness() {
         for (int i = 0; i < kRing; i++) {
             g_out.dev11->CreateTexture2D(&d, nullptr, &all[i]);
             g_out.dev11->CreateTexture2D(&d, nullptr, &fit[i]);
+            g_out.dev11->CreateTexture2D(&d, nullptr, &mid[i]);
+            g_out.dev11->CreateTexture2D(&d, nullptr, &high[i]);
         }
     }
-    if (!all[next] || !fit[next]) return;
+    if (!all[next] || !fit[next] || !mid[next] || !high[next]) return;
     g_out.ctx->CopySubresourceRegion(all[next], 0, 0, 0, 0, g_out.ratio_all, g_out.ratio_mips - 1, nullptr);
     g_out.ctx->CopySubresourceRegion(fit[next], 0, 0, 0, 0, g_out.fit[g_out.fit_current], 0, nullptr);
+    g_out.ctx->CopySubresourceRegion(mid[next], 0, 0, 0, 0, g_out.ratio, g_out.ratio_mips - 1, nullptr);
+    g_out.ctx->CopySubresourceRegion(high[next], 0, 0, 0, 0, g_out.ratio_high, g_out.ratio_mips - 1, nullptr);
     filled[next] = true;
     next = (next + 1) % kRing;
     if (!filled[next]) return;
-    D3D11_MAPPED_SUBRESOURCE a, f;
-    if (FAILED(g_out.ctx->Map(all[next], 0, D3D11_MAP_READ, 0, &a))) return;
-    float va[4], vf[4];
-    std::memcpy(va, a.pData, sizeof va);
-    g_out.ctx->Unmap(all[next], 0);
-    if (FAILED(g_out.ctx->Map(fit[next], 0, D3D11_MAP_READ, 0, &f))) return;
-    std::memcpy(vf, f.pData, sizeof vf);
-    g_out.ctx->Unmap(fit[next], 0);
+    float va[4], vf[4], vm[4], vh[4];
+    ID3D11Texture2D *sources[4] = {all[next], fit[next], mid[next], high[next]};
+    float *values[4] = {va, vf, vm, vh};
+    for (int i = 0; i < 4; i++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (FAILED(g_out.ctx->Map(sources[i], 0, D3D11_MAP_READ, 0, &m))) return;
+        std::memcpy(values[i], m.pData, 4 * sizeof(float));
+        g_out.ctx->Unmap(sources[i], 0);
+    }
     /* CClock::ms_nGameClockHours and ms_nGameClockMinutes of GTA SA 1.0 US. */
     const uintptr_t clock_minutes = 0xB70152, clock_hours = 0xB70153;
     int hours = -1, minutes = -1;
@@ -792,20 +800,42 @@ void log_brightness() {
                 std::memcpy(pos, (const void *)(matrix + 0x30), sizeof pos);
         }
     }
-    /* Insert marks the frame where the player saw a jump in brightness. */
-    static bool was_down = false;
-    bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-    bool mark = down && !was_down;
-    was_down = down;
-    if (mark) tell("Brightness log: marked");
+    /* The time cycle's current values (CTimeCycle::m_CurrentColours, a CColourSet) and the weather (CWeather), which
+     * Proper Shaders' colour filter and radiosity glow follow. */
+    struct {
+        float ambient[3];
+        float postfx1[4], postfx2[4];
+        int radiosity_limit;
+        float illumination;
+        unsigned extra_colour_on;
+        short weather_old, weather_new;
+        float weather_blend;
+    } tc = {};
+    const uintptr_t current_colours = 0xB7C4A0, extra_colour_on = 0xB7C484;
+    const uintptr_t weather_old = 0xC81320, weather_new = 0xC8131C, weather_blend = 0xC8130C;
+    if (hours >= 0) {
+        std::memcpy(tc.ambient, (const void *)(current_colours + 0x00), sizeof tc.ambient);
+        std::memcpy(tc.postfx1, (const void *)(current_colours + 0x78), sizeof tc.postfx1);
+        std::memcpy(tc.postfx2, (const void *)(current_colours + 0x88), sizeof tc.postfx2);
+        tc.radiosity_limit = *(volatile int *)(current_colours + 0x9C);
+        tc.illumination = *(volatile float *)(current_colours + 0xA4);
+        tc.extra_colour_on = *(volatile unsigned *)extra_colour_on;
+        tc.weather_old = *(volatile short *)weather_old;
+        tc.weather_new = *(volatile short *)weather_new;
+        tc.weather_blend = *(volatile float *)weather_blend;
+    }
     LARGE_INTEGER now, frequency;
     QueryPerformanceCounter(&now);
     QueryPerformanceFrequency(&frequency);
     double seconds = (double)(now.QuadPart - start.QuadPart) / frequency.QuadPart;
     double w = va[2] > 0 ? va[2] : 1;
-    std::fprintf(csv, "%.3f,%02d:%02d,%.1f,%.1f,%.1f,%d,%.5f,%.5f,%.4f,%.4f\n", seconds, hours, minutes, pos[0], pos[1],
-                 pos[2], mark ? 1 : 0, std::exp(va[0] / w), std::exp(va[1] / w), vf[0], vf[1]);
-    if (mark) std::fflush(csv);
+    std::fprintf(csv,
+                 "%.3f,%02d:%02d,%.1f,%.1f,%.1f,%.5f,%.5f,%.4f,%.4f,%.4f,%.5f,"
+                 "%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%d,%.4f,%.4f,%.4f,%.3f,%u,%d,%d,%.3f\n",
+                 seconds, hours, minutes, pos[0], pos[1], pos[2], std::exp(va[0] / w), std::exp(va[1] / w), vf[0], vf[1],
+                 vm[2], vh[2], tc.postfx1[0], tc.postfx1[1], tc.postfx1[2], tc.postfx1[3], tc.postfx2[0], tc.postfx2[1],
+                 tc.postfx2[2], tc.postfx2[3], tc.radiosity_limit, tc.ambient[0], tc.ambient[1], tc.ambient[2],
+                 tc.illumination, tc.extra_colour_on, tc.weather_old, tc.weather_new, tc.weather_blend);
     static int lines = 0;
     if (++lines % 60 == 0) std::fflush(csv);
 }
