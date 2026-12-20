@@ -111,6 +111,21 @@ All of this would be simpler and safer inside Proper Shaders, which already has 
 3. **A shared handle** for the HDR scene texture, so another process or device can read it without the `d3d9.dll`
    field.
 
+## For the native Direct3D 12 version
+
+In a renderer that presents through its own DXGI swap chain, most of this note is not needed: the swap chain can be
+created as R16G16B16A16_FLOAT with `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (scRGB) or R10G10B10A2 with
+`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` (HDR10), and the tone mapper can map the scene to nits directly. What we
+learned that still applies there:
+
+- **Paper white and peak as settings.** Up to paper white the picture should match the SDR look; only highlights above
+  it should use the extra range. A paper white around 200 nits and a peak of the screen's maximum worked well here.
+- **A soft shoulder towards the peak.** Bright areas clipped flat at the peak looked worse than a gradual approach.
+- **Highlights relative to the SDR curve.** The SDR curve with Gamma 1.4 and the colour table spreads highlights, so
+  an HDR curve that only continues it past white keeps the familiar look.
+- **The HUD at paper white,** drawn after tone mapping, so white text does not shine.
+- **Frame pacing with the upscaler:** any HDR data must come from the same frame as the picture that is presented.
+
 ## Files
 
 - `hdr.cpp`: the add-on.
