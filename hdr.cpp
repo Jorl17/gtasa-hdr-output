@@ -54,7 +54,8 @@ struct Settings {
     int mode = 1; // MODE_SCENE, MODE_STRETCH or MODE_OFF
     int toggle_key = VK_F9;
     bool scene_copy_at_present = false; // copy the scene when the frame is shown, not at the start of Composite
-    int scene_delay_frames = 1;         // how many frames the picture shown is behind the scene (0 to 2)
+    int scene_offset = 0;               // frames the scene is older (1, 2) or newer (-1) than the picture shown
+    int align_key = VK_F10;
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     bool debug_fake_scene = false;
@@ -78,7 +79,10 @@ void read_settings() {
     g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
     g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
     g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
-    g_settings.scene_delay_frames = std::clamp((int)GetPrivateProfileIntA("HDR", "SceneDelayFrames", 1, ini), 0, 2);
+    char offset[16];
+    GetPrivateProfileStringA("HDR", "SceneOffset", "0", offset, sizeof offset, ini);
+    g_settings.scene_offset = std::clamp(std::atoi(offset), -1, 2);
+    g_settings.align_key = (int)GetPrivateProfileIntA("HDR", "AlignKey", VK_F10, ini);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
@@ -434,8 +438,8 @@ struct Scene {
     volatile bool copied = false, failed = false;
     ID3D11Texture2D *tex11 = nullptr;
     ID3D11ShaderResourceView *view = nullptr;
-    /* Older scenes, for a picture that comes late: with Proper Shaders' upscaler on, the picture shown is a frame or
-     * more behind the scene. Each new scene is copied into the next slot; we read the one SceneDelayFrames back. */
+    /* The last three scenes. With Proper Shaders' upscaler on, the picture shown and the scene can be from different
+     * frames; SceneOffset (or the align key) chooses which scene goes with the picture. */
     ID3D11Texture2D *ring[3] = {};
     ID3D11ShaderResourceView *ring_view[3] = {};
     volatile LONG copies = 0;
@@ -519,9 +523,9 @@ ID3D11ShaderResourceView *scene_view() {
             log_line("Real HDR: opening the scene texture in Direct3D 11 failed.");
     }
     view = g_scene.view;
-    const int delay = g_settings.scene_delay_frames;
-    if (view && delay > 0) {
-        const int slots = delay + 1;
+    const int delay = g_settings.scene_offset > 0 ? g_settings.scene_offset : 0;
+    if (view) {
+        const int slots = 3;
         D3D11_TEXTURE2D_DESC d;
         g_scene.tex11->GetDesc(&d);
         D3D11_TEXTURE2D_DESC rd = {};
@@ -545,7 +549,7 @@ ID3D11ShaderResourceView *scene_view() {
                 g_out.ctx->CopyResource(g_scene.ring[copies % slots], g_scene.tex11);
             }
             /* The slot written delay copies ago. */
-            view = g_scene.ring_view[(copies - delay + slots * 4) % slots];
+            if (delay > 0) view = g_scene.ring_view[(copies - delay + slots * 4) % slots];
         }
     }
     LeaveCriticalSection(&g_scene.lock);
@@ -679,7 +683,8 @@ extern DWORD log_from;
 
 /* Draws the HDR output of source s into the swap chain's buffer, with the highlights from the scene (mode 1) or by
  * expanding the SDR picture (mode 0). With measure false, the ratios measured for this frame are used again. */
-bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool measure = true) {
+bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool measure = true, ID3D11ShaderResourceView *frame = nullptr) {
+    if (!frame) frame = s.shared_view;
     ID3D11Texture2D *target = nullptr;
     HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
     if (FAILED(hr)) return fail("getting the swap chain buffer", hr), false;
@@ -710,7 +715,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
     if (scene && measure && mode == 1) {
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
-        ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
+        ID3D11ShaderResourceView *inputs[2] = {frame, scene};
         ID3D11RenderTargetView *targets[2] = {g_out.ratio_rtv, g_out.ratio_high_rtv};
         g_out.ctx->OMSetRenderTargets(2, targets, nullptr);
         g_out.ctx->RSSetViewports(1, &rvp);
@@ -725,7 +730,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_out.ctx->RSSetViewports(1, &vp);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    ID3D11ShaderResourceView *inputs[4] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr,
+    ID3D11ShaderResourceView *inputs[4] = {frame, scene, scene ? g_out.ratio_view : nullptr,
                                             scene ? g_out.ratio_high_view : nullptr};
     g_out.ctx->PSSetShaderResources(0, 4, inputs);
     g_out.ctx->Draw(3, 0);
@@ -771,7 +776,23 @@ void toggle() {
     }
 }
 
+void check_align_key() {
+    static bool was_down = false;
+    bool down = (GetAsyncKeyState(g_settings.align_key) & 0x8000) != 0;
+    if (down == was_down) return;
+    was_down = down;
+    if (!down || !g_out.window || GetForegroundWindow() != GetAncestor(g_out.window, GA_ROOT)) return;
+    static const int order[4] = {0, 1, 2, -1};
+    int i = 0;
+    while (i < 4 && order[i] != g_settings.scene_offset) i++;
+    g_settings.scene_offset = order[(i + 1) % 4];
+    static const char *const names[4] = {"HDR alignment: picture and scene of the same frame", "HDR alignment: scene 1 frame older",
+                                         "HDR alignment: scene 2 frames older", "HDR alignment: picture 1 frame older"};
+    tell(names[(i + 1) % 4]);
+}
+
 void check_toggle_key() {
+    check_align_key();
     static bool was_down = false;
     static int frames = 0;
     if (g_settings.test_toggle_every_frames > 0 && ++frames % g_settings.test_toggle_every_frames == 0) return toggle();
@@ -817,7 +838,33 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_settings.scene_copy_at_present && g_settings.mode == MODE_SCENE) copy_scene();
     ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view() : nullptr;
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
-    if (!draw_output(s, scene, g_settings.mode)) return back->Release(), false;
+    /* With SceneOffset -1 the picture is a frame older than the scene: we show the
+     * previous picture with the current scene. The last picture is kept for that. */
+    ID3D11ShaderResourceView *frame_view = s.shared_view;
+    if (g_settings.mode == MODE_SCENE && scene && s.shared11) {
+        static ID3D11Texture2D *previous = nullptr;
+        static ID3D11ShaderResourceView *previous_view = nullptr;
+        static ID3D11Texture2D *held = nullptr;
+        static ID3D11ShaderResourceView *held_view = nullptr;
+        D3D11_TEXTURE2D_DESC d, pd = {};
+        s.shared11->GetDesc(&d);
+        if (previous) previous->GetDesc(&pd);
+        if (!previous || pd.Width != d.Width || pd.Height != d.Height) {
+            release(previous_view), release(previous), release(held_view), release(held);
+            d.MiscFlags = 0;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &previous))) g_out.dev11->CreateShaderResourceView(previous, nullptr, &previous_view);
+            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&d, nullptr, &held))) g_out.dev11->CreateShaderResourceView(held, nullptr, &held_view);
+            if (previous) g_out.ctx->CopyResource(previous, s.shared11);
+        }
+        if (previous_view && held_view) {
+            /* held: last frame's picture; previous becomes this frame's, for the next frame. */
+            g_out.ctx->CopyResource(held, previous);
+            g_out.ctx->CopyResource(previous, s.shared11);
+            if (g_settings.scene_offset < 0) frame_view = held_view;
+        }
+    }
+    if (!draw_output(s, scene, g_settings.mode, true, frame_view)) return back->Release(), false;
     if (reporting) report(frame, s, back, override);
     if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
     hr = g_out.chain->Present(0, 0);
