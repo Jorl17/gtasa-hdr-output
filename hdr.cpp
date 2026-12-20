@@ -62,6 +62,7 @@ struct Settings {
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     bool debug_fake_scene = false;
+    bool log_brightness = false;      // write the brightness of the picture and the scene to a CSV file
     int test_toggle_every_frames = 0; // test: switch as with the toggle key every N frames // use the finished frame as the scene, to test the scene path without Proper Shaders
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
@@ -94,6 +95,7 @@ void read_settings() {
     g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
     g_settings.debug_fake_scene = GetPrivateProfileIntA("Test", "FakeScene", 0, ini) != 0;
     g_settings.test_toggle_every_frames = (int)GetPrivateProfileIntA("Test", "ToggleEveryFrames", 0, ini);
+    g_settings.log_brightness = GetPrivateProfileIntA("Test", "LogBrightness", 0, ini) != 0;
 }
 
 const char kShader[] = R"(
@@ -118,7 +120,8 @@ float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
 // Samples of Proper Shaders' curve from scene to picture, as averages of log brightness: in the midtones (target 0)
 // and in the bright areas below white (target 1), each (log picture, log scene, share).
-struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; };
+// Target 2 has the average log brightness of the whole picture and scene, for LogBrightness.
+struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; float4 all : SV_Target2; };
 Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
     float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
@@ -128,6 +131,7 @@ Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     Ratios r;
     r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
     r.high = float4(h * ls, h * lh, h, 0);
+    r.all = float4(ls, lh, 1, 0);
     return r;
 }
 
@@ -220,9 +224,9 @@ struct Output {
     ID3D11ShaderResourceView *fit_view[2] = {};
     int fit_current = 0;
     LARGE_INTEGER last_fit_time = {};
-    ID3D11Texture2D *ratio = nullptr, *ratio_high = nullptr;
-    ID3D11RenderTargetView *ratio_rtv = nullptr, *ratio_high_rtv = nullptr;
-    ID3D11ShaderResourceView *ratio_view = nullptr, *ratio_high_view = nullptr;
+    ID3D11Texture2D *ratio = nullptr, *ratio_high = nullptr, *ratio_all = nullptr;
+    ID3D11RenderTargetView *ratio_rtv = nullptr, *ratio_high_rtv = nullptr, *ratio_all_rtv = nullptr;
+    ID3D11ShaderResourceView *ratio_view = nullptr, *ratio_high_view = nullptr, *ratio_all_view = nullptr;
     UINT ratio_mips = 0;
 };
 Output g_out;
@@ -385,6 +389,9 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
         if (SUCCEEDED(hr)) hr = g_out.dev11->CreateTexture2D(&rd, nullptr, &g_out.ratio_high);
         if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.ratio_high, nullptr, &g_out.ratio_high_rtv);
         if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.ratio_high, nullptr, &g_out.ratio_high_view);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateTexture2D(&rd, nullptr, &g_out.ratio_all);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.ratio_all, nullptr, &g_out.ratio_all_rtv);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.ratio_all, nullptr, &g_out.ratio_all_view);
         if (SUCCEEDED(hr)) {
             g_out.ratio->GetDesc(&rd);
             g_out.ratio_mips = rd.MipLevels;
@@ -717,6 +724,88 @@ extern DWORD log_from;
 }
 
 
+/* With [Test] LogBrightness = 1, write one line per frame to AppRecipes.HdrOutput.brightness.csv: the time, the
+ * game clock, the geometric mean brightness of the finished picture and of Proper Shaders' scene, and our fitted
+ * curve (log c, p). A step in the scene comes from the lighting; a step only in the picture comes from the exposure
+ * and colour filter. The values are read back three frames later, so reading never stalls the frame. */
+void tell(const char *text);
+
+void log_brightness() {
+    const int kRing = 4;
+    static ID3D11Texture2D *all[kRing] = {}, *fit[kRing] = {};
+    static bool filled[kRing] = {};
+    static int next = 0;
+    static FILE *csv = nullptr;
+    static LARGE_INTEGER start;
+    if (!csv) {
+        char path[MAX_PATH];
+        std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.brightness.csv", g_dir);
+        csv = std::fopen(path, "w");
+        if (!csv) return;
+        std::fprintf(csv, "seconds,game_time,x,y,z,mark,picture,scene,fit_log_c,fit_p\n");
+        QueryPerformanceCounter(&start);
+        D3D11_TEXTURE2D_DESC d = {};
+        d.Width = d.Height = d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        for (int i = 0; i < kRing; i++) {
+            g_out.dev11->CreateTexture2D(&d, nullptr, &all[i]);
+            g_out.dev11->CreateTexture2D(&d, nullptr, &fit[i]);
+        }
+    }
+    if (!all[next] || !fit[next]) return;
+    g_out.ctx->CopySubresourceRegion(all[next], 0, 0, 0, 0, g_out.ratio_all, g_out.ratio_mips - 1, nullptr);
+    g_out.ctx->CopySubresourceRegion(fit[next], 0, 0, 0, 0, g_out.fit[g_out.fit_current], 0, nullptr);
+    filled[next] = true;
+    next = (next + 1) % kRing;
+    if (!filled[next]) return;
+    D3D11_MAPPED_SUBRESOURCE a, f;
+    if (FAILED(g_out.ctx->Map(all[next], 0, D3D11_MAP_READ, 0, &a))) return;
+    float va[4], vf[4];
+    std::memcpy(va, a.pData, sizeof va);
+    g_out.ctx->Unmap(all[next], 0);
+    if (FAILED(g_out.ctx->Map(fit[next], 0, D3D11_MAP_READ, 0, &f))) return;
+    std::memcpy(vf, f.pData, sizeof vf);
+    g_out.ctx->Unmap(fit[next], 0);
+    /* CClock::ms_nGameClockHours and ms_nGameClockMinutes of GTA SA 1.0 US. */
+    const uintptr_t clock_minutes = 0xB70152, clock_hours = 0xB70153;
+    int hours = -1, minutes = -1;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery((const void *)clock_minutes, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+        hours = *(volatile unsigned char *)clock_hours;
+        minutes = *(volatile unsigned char *)clock_minutes;
+    }
+    /* The player's position: the matrix of the player ped (FindPlayerPed's pointer), translation at +0x30. */
+    float pos[3] = {0, 0, 0};
+    const uintptr_t player_ped = 0xB6F5F0;
+    if (hours >= 0) {
+        uintptr_t ped = *(volatile uintptr_t *)player_ped;
+        if (ped && VirtualQuery((const void *)ped, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT) {
+            uintptr_t matrix = *(volatile uintptr_t *)(ped + 0x14);
+            if (matrix && VirtualQuery((const void *)matrix, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT)
+                std::memcpy(pos, (const void *)(matrix + 0x30), sizeof pos);
+        }
+    }
+    /* F11 marks the frame where the player saw a jump in brightness. */
+    static bool was_down = false;
+    bool down = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+    bool mark = down && !was_down;
+    was_down = down;
+    if (mark) tell("Brightness log: marked");
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    double seconds = (double)(now.QuadPart - start.QuadPart) / frequency.QuadPart;
+    double w = va[2] > 0 ? va[2] : 1;
+    std::fprintf(csv, "%.3f,%02d:%02d,%.1f,%.1f,%.1f,%d,%.5f,%.5f,%.4f,%.4f\n", seconds, hours, minutes, pos[0], pos[1],
+                 pos[2], mark ? 1 : 0, std::exp(va[0] / w), std::exp(va[1] / w), vf[0], vf[1]);
+    if (mark) std::fflush(csv);
+    static int lines = 0;
+    if (++lines % 60 == 0) std::fflush(csv);
+}
+
 /* Draws the HDR output of source s into the swap chain's buffer, with the highlights from the scene (mode 1) or by
  * expanding the SDR picture (mode 0). With measure false, the ratios measured for this frame are used again. */
 bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool measure = true, ID3D11ShaderResourceView *frame = nullptr) {
@@ -759,8 +848,8 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
         ID3D11ShaderResourceView *inputs[2] = {frame, scene};
-        ID3D11RenderTargetView *targets[2] = {g_out.ratio_rtv, g_out.ratio_high_rtv};
-        g_out.ctx->OMSetRenderTargets(2, targets, nullptr);
+        ID3D11RenderTargetView *targets[3] = {g_out.ratio_rtv, g_out.ratio_high_rtv, g_out.ratio_all_rtv};
+        g_out.ctx->OMSetRenderTargets(3, targets, nullptr);
         g_out.ctx->RSSetViewports(1, &rvp);
         g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
         g_out.ctx->PSSetShaderResources(0, 2, inputs);
@@ -768,6 +857,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         g_out.ctx->GenerateMips(g_out.ratio_view);
         g_out.ctx->GenerateMips(g_out.ratio_high_view);
+        if (g_settings.log_brightness) g_out.ctx->GenerateMips(g_out.ratio_all_view);
         /* Blend the new fit into the last one: read fit[current], write fit[other], then swap. */
         int other = 1 - g_out.fit_current;
         D3D11_VIEWPORT fvp = {0, 0, 1, 1, 0, 1};
@@ -781,6 +871,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         ID3D11ShaderResourceView *none5[5] = {};
         g_out.ctx->PSSetShaderResources(0, 5, none5);
         g_out.fit_current = other;
+        if (g_settings.log_brightness) log_brightness();
     }
     D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
