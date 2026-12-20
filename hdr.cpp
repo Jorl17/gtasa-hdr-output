@@ -171,7 +171,6 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     release(adapter);
     if (FAILED(hr)) return release(factory), fail("D3D11CreateDevice", hr), false;
 
-    g_out.window = created.hFocusWindow;
     RECT client;
     GetClientRect(g_out.window, &client);
     DXGI_SWAP_CHAIN_DESC1 desc = {};
@@ -275,7 +274,89 @@ bool ensure_size(UINT width, UINT height) {
 }
 
 /* Returns true when we showed the frame, so Direct3D 9 must not. */
-bool show_frame(IDirect3DDevice9 *dev9) {
+float half_to_float(unsigned short h) {
+    unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 31, mant = h & 1023;
+    float v = exp == 0 ? std::ldexp((float)mant, -24) : exp == 31 ? 65504.0f : std::ldexp((float)(mant | 1024), (int)exp - 25);
+    return sign ? -v : v;
+}
+
+/* For the first frames we show, the log gets the windows and the centre pixel at each step, to find where a
+ * picture goes missing. */
+void report(int frame, IDirect3DDevice9 *dev9, IDirect3DSurface9 *back, HWND override) {
+    D3DDEVICE_CREATION_PARAMETERS created = {};
+    dev9->GetCreationParameters(&created);
+    HWND device_window = nullptr;
+    IDirect3DSwapChain9 *chain9 = nullptr;
+    if (SUCCEEDED(dev9->GetSwapChain(0, &chain9))) {
+        D3DPRESENT_PARAMETERS pp;
+        if (SUCCEEDED(chain9->GetPresentParameters(&pp))) device_window = pp.hDeviceWindow;
+        chain9->Release();
+    }
+    RECT r = {};
+    GetClientRect(g_out.window, &r);
+    log_line("Frame %d: focus window %p, device window %p, Present window %p; we show in %p (%ldx%ld, %s).", frame,
+             (void *)created.hFocusWindow, (void *)device_window, (void *)override, (void *)g_out.window, r.right,
+             r.bottom, IsWindowVisible(g_out.window) ? "visible" : "hidden");
+
+    unsigned long pixel9 = 0;
+    D3DSURFACE_DESC bd;
+    back->GetDesc(&bd);
+    IDirect3DSurface9 *one = nullptr, *sys = nullptr;
+    RECT centre = {(LONG)bd.Width / 2, (LONG)bd.Height / 2, (LONG)bd.Width / 2 + 1, (LONG)bd.Height / 2 + 1};
+    if (SUCCEEDED(dev9->CreateRenderTarget(1, 1, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &one, nullptr)) &&
+        SUCCEEDED(dev9->CreateOffscreenPlainSurface(1, 1, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, nullptr)) &&
+        SUCCEEDED(dev9->StretchRect(back, &centre, one, nullptr, D3DTEXF_NONE)) && SUCCEEDED(dev9->GetRenderTargetData(one, sys))) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+            pixel9 = *(unsigned long *)lr.pBits;
+            sys->UnlockRect();
+        }
+    }
+    release(one);
+    release(sys);
+
+    unsigned long pixel11 = 0;
+    float out[4] = {};
+    D3D11_TEXTURE2D_DESC sd = {};
+    sd.Width = sd.Height = 1;
+    sd.MipLevels = sd.ArraySize = 1;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    D3D11_BOX box = {(UINT)centre.left, (UINT)centre.top, 0, (UINT)centre.right, (UINT)centre.bottom, 1};
+    ID3D11Texture2D *staging = nullptr;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (SUCCEEDED(g_out.dev11->CreateTexture2D(&sd, nullptr, &staging))) {
+        g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_out.shared11, 0, &box);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            pixel11 = *(unsigned long *)m.pData;
+            g_out.ctx->Unmap(staging, 0);
+        }
+    }
+    release(staging);
+    ID3D11Texture2D *target = nullptr;
+    sd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (SUCCEEDED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target)) &&
+        SUCCEEDED(g_out.dev11->CreateTexture2D(&sd, nullptr, &staging))) {
+        D3D11_TEXTURE2D_DESC td;
+        target->GetDesc(&td);
+        D3D11_BOX tbox = {td.Width / 2, td.Height / 2, 0, td.Width / 2 + 1, td.Height / 2 + 1, 1};
+        g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, target, 0, &tbox);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            const unsigned short *h = (const unsigned short *)m.pData;
+            for (int i = 0; i < 4; i++) out[i] = half_to_float(h[i]);
+            g_out.ctx->Unmap(staging, 0);
+        }
+    }
+    release(staging);
+    release(target);
+    log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
+             frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
+}
+
+bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_out.failed || !g_settings.enabled) return false;
     /* Only the device that shows the game: the first one that presents to a visible window. Proper Shaders' helper
      * devices pass straight through. */
@@ -287,6 +368,20 @@ bool show_frame(IDirect3DDevice9 *dev9) {
         g_out.dev9 = dev9;
         dev9->AddRef();
     }
+    if (!g_out.window) {
+        /* The window the frame is shown in: the one named in Present, else the swap chain's device window, else the
+         * device's focus window. */
+        HWND device_window = nullptr;
+        IDirect3DSwapChain9 *chain9 = nullptr;
+        if (SUCCEEDED(dev9->GetSwapChain(0, &chain9))) {
+            D3DPRESENT_PARAMETERS pp;
+            if (SUCCEEDED(chain9->GetPresentParameters(&pp))) device_window = pp.hDeviceWindow;
+            chain9->Release();
+        }
+        D3DDEVICE_CREATION_PARAMETERS created = {};
+        dev9->GetCreationParameters(&created);
+        g_out.window = override ? override : device_window ? device_window : created.hFocusWindow;
+    }
     IDirect3DSurface9 *back = nullptr;
     HRESULT hr = dev9->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
     if (FAILED(hr)) return fail("GetBackBuffer", hr), false;
@@ -294,8 +389,10 @@ bool show_frame(IDirect3DDevice9 *dev9) {
     back->GetDesc(&bd);
     if (!ensure_size(bd.Width, bd.Height)) return back->Release(), false;
     hr = dev9->StretchRect(back, nullptr, g_out.shared9_surface, nullptr, D3DTEXF_NONE);
-    back->Release();
-    if (FAILED(hr)) return fail("StretchRect into the shared texture", hr), false;
+    static int frame = 0;
+    frame++;
+    bool reporting = frame == 1 || frame == 60 || frame == 600;
+    if (FAILED(hr)) return back->Release(), fail("StretchRect into the shared texture", hr), false;
     if (g_out.done9) {
         g_out.done9->Issue(D3DISSUE_END);
         while (g_out.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
@@ -334,6 +431,8 @@ bool show_frame(IDirect3DDevice9 *dev9) {
     ID3D11ShaderResourceView *none = nullptr;
     g_out.ctx->PSSetShaderResources(0, 1, &none);
     rtv->Release();
+    if (reporting) report(frame, dev9, back, override);
+    back->Release();
     hr = g_out.chain->Present(0, 0);
     if (FAILED(hr)) return fail("Present of the swap chain", hr), false;
     return true;
@@ -380,13 +479,13 @@ void patch(void **vtable, int index, void *hook) {
 }
 
 HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
-    if (show_frame(dev)) return S_OK;
+    if (show_frame(dev, window)) return S_OK;
     return ((PresentFn)original(dev, VT_PRESENT))(dev, src, dst, window, dirty);
 }
 
 HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *dev, const RECT *src, const RECT *dst, HWND window,
                                           const RGNDATA *dirty, DWORD flags) {
-    if (show_frame(dev)) return S_OK;
+    if (show_frame(dev, window)) return S_OK;
     return ((PresentExFn)original(dev, VT_PRESENT_EX))(dev, src, dst, window, dirty, flags);
 }
 
