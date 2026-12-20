@@ -79,7 +79,8 @@ void read_settings() {
 const char kShader[] = R"(
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> scene : register(t1);
-Texture2D<float4> ratio : register(t2);
+Texture2D<float4> ratio_mid : register(t2);
+Texture2D<float4> ratio_high : register(t3);
 SamplerState point_sampler : register(s0);
 cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float2 pad; };
 
@@ -94,15 +95,19 @@ float3 srgb_to_linear(float3 c) {
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
 
-// How bright the finished picture is per unit of Proper Shaders' scene: in the midtones (x, y) and in the bright areas
-// just below white (z, w), each as the sum of ratios and the share of pixels.
-float4 ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+// Samples of Proper Shaders' curve from scene to picture, as averages of log brightness: in the midtones (target 0)
+// and in the bright areas below white (target 1), each (log picture, log scene, share).
+struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; };
+Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
     float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
-    float r = ys / max(yh, 1e-4);
+    float ls = log(max(ys, 1e-5)), lh = log(max(yh, 1e-5));
     float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
-    float h = (ys > 0.7 && ys < 0.97 && yh > 1e-4) ? 1.0 : 0.0;
-    return float4(m * r, m, h * r, h);
+    float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
+    Ratios r;
+    r.mid = float4(m * ls, m * lh, m, 0);
+    r.high = float4(h * ls, h * lh, h, 0);
+    return r;
 }
 
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
@@ -110,15 +115,23 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float ys = luma(c);
     float top = peak / paper;
     float gain;
-    float4 a = ratio.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
-    if (use_scene > 0.5 && has_scene > 0.5 && (a.w > 1e-6 || a.y > 1e-6)) {
-        // Real HDR: Proper Shaders squeezes the scene's highlights into white. We take the ratio of picture to scene in
-        // the areas just below white (else in the midtones) as the anchor, and raise a bright pixel by how far its
-        // scene brightness goes beyond that, up to the peak. Midtones and colours stay as Proper Shaders made them.
-        float k = a.w > 1e-6 ? a.z / a.w : a.x / a.y;
-        float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0)) * k;
+    float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    if (use_scene > 0.5 && has_scene > 0.5 && a.z > 1e-6) {
+        // Real HDR: Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones
+        // and the bright areas below white, continued past white. A bright pixel shows as bright as that curve says,
+        // up to the peak. Midtones and colours stay as Proper Shaders made them.
+        float ls_m = a.x / a.z, lh_m = a.y / a.z;
+        float p = 1.0;
+        if (b.z > 1e-6) {
+            float ls_h = b.x / b.z, lh_h = b.y / b.z;
+            if (lh_h - lh_m > 0.1) p = clamp((ls_h - ls_m) / (lh_h - lh_m), 0.5, 4.0);
+        }
+        float log_c = ls_m - p * lh_m;
+        float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0));
+        float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
-        gain = lerp(1.0, clamp(yh / max(ys, 1e-4), 1.0, top), w);
+        gain = lerp(1.0, clamp(wanted / max(ys, 1e-4), 1.0, top), w);
     } else {
         // Stage 1: expand the SDR picture.
         gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
@@ -165,9 +178,9 @@ struct Output {
     ID3D11SamplerState *sampler = nullptr;
     ID3D11Buffer *tone = nullptr;
     ID3D11PixelShader *ps_ratio = nullptr;
-    ID3D11Texture2D *ratio = nullptr;
-    ID3D11RenderTargetView *ratio_rtv = nullptr;
-    ID3D11ShaderResourceView *ratio_view = nullptr;
+    ID3D11Texture2D *ratio = nullptr, *ratio_high = nullptr;
+    ID3D11RenderTargetView *ratio_rtv = nullptr, *ratio_high_rtv = nullptr;
+    ID3D11ShaderResourceView *ratio_view = nullptr, *ratio_high_view = nullptr;
     UINT ratio_mips = 0;
 };
 Output g_out;
@@ -297,6 +310,9 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
         hr = g_out.dev11->CreateTexture2D(&rd, nullptr, &g_out.ratio);
         if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.ratio, nullptr, &g_out.ratio_rtv);
         if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.ratio, nullptr, &g_out.ratio_view);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateTexture2D(&rd, nullptr, &g_out.ratio_high);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.ratio_high, nullptr, &g_out.ratio_high_rtv);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.ratio_high, nullptr, &g_out.ratio_high_view);
         if (SUCCEEDED(hr)) {
             g_out.ratio->GetDesc(&rd);
             g_out.ratio_mips = rd.MipLevels;
@@ -551,15 +567,20 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
         D3D11_TEXTURE2D_DESC kd = sd;
         kd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
         UINT last = g_out.ratio_mips - 1;
-        if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
-            g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_out.ratio, last, nullptr);
-            D3D11_MAPPED_SUBRESOURCE m;
-            if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
-                std::memcpy(k, m.pData, sizeof k);
-                g_out.ctx->Unmap(staging, 0);
+        float kh[4] = {};
+        for (int t = 0; t < 2; t++)
+            if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
+                g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, t ? g_out.ratio_high : g_out.ratio, last, nullptr);
+                D3D11_MAPPED_SUBRESOURCE m;
+                if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+                    std::memcpy(t ? kh : k, m.pData, sizeof k);
+                    g_out.ctx->Unmap(staging, 0);
+                }
+                release(staging);
             }
-            release(staging);
-        }
+        float p = 1.0f;
+        if (k[2] > 0 && kh[2] > 0 && kh[1] / kh[2] - k[1] / k[2] > 0.1f)
+            p = (kh[0] / kh[2] - k[0] / k[2]) / (kh[1] / kh[2] - k[1] / k[2]);
         kd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
             D3D11_BOX sbox = {g_scene.width / 2, g_scene.height / 2, 0, g_scene.width / 2 + 1, g_scene.height / 2 + 1, 1};
@@ -572,8 +593,10 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
             }
             release(staging);
         }
-        log_line("Frame %d: real HDR: ratio in the midtones %.4f (share %.3f), just below white %.4f (share %.4f); scene centre %.3f %.3f %.3f.",
-                 frame, k[1] > 0 ? k[0] / k[1] : 0.0f, k[1], k[3] > 0 ? k[2] / k[3] : 0.0f, k[3], sc[0], sc[1], sc[2]);
+        log_line("Frame %d: real HDR: curve exponent %.3f; midtones share %.3f (log picture %.3f, log scene %.3f), "
+                 "bright areas share %.4f (log picture %.3f, log scene %.3f); scene centre %.3f %.3f %.3f.",
+                 frame, p, k[2], k[2] > 0 ? k[0] / k[2] : 0.0f, k[2] > 0 ? k[1] / k[2] : 0.0f, kh[2],
+                 kh[2] > 0 ? kh[0] / kh[2] : 0.0f, kh[2] > 0 ? kh[1] / kh[2] : 0.0f, sc[0], sc[1], sc[2]);
     }
     log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
@@ -618,23 +641,26 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode) {
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
         ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
-        g_out.ctx->OMSetRenderTargets(1, &g_out.ratio_rtv, nullptr);
+        ID3D11RenderTargetView *targets[2] = {g_out.ratio_rtv, g_out.ratio_high_rtv};
+        g_out.ctx->OMSetRenderTargets(2, targets, nullptr);
         g_out.ctx->RSSetViewports(1, &rvp);
         g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
         g_out.ctx->PSSetShaderResources(0, 2, inputs);
         g_out.ctx->Draw(3, 0);
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         g_out.ctx->GenerateMips(g_out.ratio_view);
+        g_out.ctx->GenerateMips(g_out.ratio_high_view);
     }
     D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_out.ctx->RSSetViewports(1, &vp);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    ID3D11ShaderResourceView *inputs[3] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr};
-    g_out.ctx->PSSetShaderResources(0, 3, inputs);
+    ID3D11ShaderResourceView *inputs[4] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr,
+                                            scene ? g_out.ratio_high_view : nullptr};
+    g_out.ctx->PSSetShaderResources(0, 4, inputs);
     g_out.ctx->Draw(3, 0);
-    ID3D11ShaderResourceView *none[3] = {};
-    g_out.ctx->PSSetShaderResources(0, 3, none);
+    ID3D11ShaderResourceView *none[4] = {};
+    g_out.ctx->PSSetShaderResources(0, 4, none);
     rtv->Release();
     return true;
 }
