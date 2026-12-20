@@ -1,9 +1,12 @@
 /* AppRecipes.HdrOutput.asi: HDR output for GTA San Andreas with SA Proper Shaders.
  *
  * Direct3D 9 cannot show an HDR picture on Windows. We hook the game's Direct3D 9 device below Proper Shaders and,
- * in place of its Present, copy the finished frame into a texture shared with Direct3D 11 (Proper Shaders creates the
- * device with Direct3D 9Ex, which can share textures). Direct3D 11 then draws the frame into an HDR swap chain on the
- * game's window: 16-bit float, scRGB (linear, Rec. 709 primaries, 1.0 = 80 nits).
+ * in place of its Present, copy the finished frame into a texture shared with Direct3D 11. Direct3D 11 then draws the
+ * frame into an HDR swap chain on the game's window: 16-bit float, scRGB (linear, Rec. 709 primaries, 1.0 = 80 nits).
+ *
+ * The game's device is a plain Direct3D 9 device, which cannot share textures. Proper Shaders turns sharing on for it
+ * when its upscaler bridge starts (with [Upscaler] Enabled). Until then we try again every 30 frames and let
+ * Direct3D 9 show the frames, and we create the HDR swap chain only once sharing works.
  *
  * Stage 1, this file: the frame is SDR, so the shader only expands it. Up to the midtones it keeps the picture as it
  * is, at PaperWhiteNits; the highlights rise towards PeakNits. The HUD is part of the frame and rises with it.
@@ -100,12 +103,14 @@ template <class T> void release(T *&p) {
 /* Everything we create, for one device. */
 struct Output {
     bool failed = false;
-    IDirect3DDevice9Ex *dev9 = nullptr;
+    IDirect3DDevice9 *dev9 = nullptr;
     IDirect3DTexture9 *shared9 = nullptr;
     IDirect3DSurface9 *shared9_surface = nullptr;
     IDirect3DQuery9 *done9 = nullptr;
     HANDLE shared_handle = nullptr;
     UINT width = 0, height = 0;
+    int frames_until_retry = 0;
+    bool told_waiting = false;
     HWND window = nullptr;
     ID3D11Device *dev11 = nullptr;
     ID3D11DeviceContext *ctx = nullptr;
@@ -120,6 +125,7 @@ struct Output {
 Output g_out;
 
 void release_size_dependent() {
+    release(g_out.done9);
     release(g_out.shared_view);
     release(g_out.shared11);
     release(g_out.shared9_surface);
@@ -138,12 +144,8 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     dev9->GetCreationParameters(&created);
     IDirect3D9 *d3d9 = nullptr;
     dev9->GetDirect3D(&d3d9);
-    IDirect3D9Ex *d3d9ex = nullptr;
-    LUID luid = {};
-    if (d3d9 && SUCCEEDED(d3d9->QueryInterface(__uuidof(IDirect3D9Ex), (void **)&d3d9ex))) {
-        d3d9ex->GetAdapterLUID(created.AdapterOrdinal, &luid);
-        d3d9ex->Release();
-    }
+    D3DADAPTER_IDENTIFIER9 id = {};
+    if (d3d9) d3d9->GetAdapterIdentifier(created.AdapterOrdinal, 0, &id);
     release(d3d9);
 
     IDXGIFactory2 *factory = nullptr;
@@ -153,7 +155,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     for (UINT i = 0; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; i++) {
         DXGI_ADAPTER_DESC1 desc;
         adapter->GetDesc1(&desc);
-        if (desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart) break;
+        if (desc.VendorId == id.VendorId && desc.DeviceId == id.DeviceId) break;
         release(adapter);
     }
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -218,10 +220,22 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
 
 bool ensure_size(UINT width, UINT height) {
     if (g_out.shared9 && g_out.width == width && g_out.height == height) return true;
+    if (g_out.frames_until_retry > 0) return g_out.frames_until_retry--, false;
     release_size_dependent();
     HRESULT hr = g_out.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                            &g_out.shared9, &g_out.shared_handle);
+    if (hr == D3DERR_INVALIDCALL) {
+        /* Texture sharing is not on for this device yet. */
+        if (!g_out.told_waiting) log_line("Waiting for texture sharing on the game's device (Proper Shaders' upscaler bridge turns it on).");
+        g_out.told_waiting = true;
+        g_out.frames_until_retry = 30;
+        return false;
+    }
     if (FAILED(hr)) return fail("creating the shared Direct3D 9 texture", hr), false;
+    if (g_out.told_waiting) log_line("Texture sharing is on.");
+    g_out.told_waiting = false;
+    g_out.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &g_out.done9);
+    if (!g_out.dev11 && !create_d3d11(g_out.dev9)) return false;
     g_out.shared9->GetSurfaceLevel(0, &g_out.shared9_surface);
     hr = g_out.dev11->OpenSharedResource(g_out.shared_handle, __uuidof(ID3D11Texture2D), (void **)&g_out.shared11);
     if (FAILED(hr)) return fail("opening the shared texture in Direct3D 11", hr), false;
@@ -245,11 +259,15 @@ bool ensure_size(UINT width, UINT height) {
 /* Returns true when we showed the frame, so Direct3D 9 must not. */
 bool show_frame(IDirect3DDevice9 *dev9) {
     if (g_out.failed || !g_settings.enabled) return false;
+    /* Only the device that shows the game: the first one that presents to a visible window. Proper Shaders' helper
+     * devices pass straight through. */
+    if (g_out.dev9 && dev9 != g_out.dev9) return false;
     if (!g_out.dev9) {
-        if (FAILED(dev9->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&g_out.dev9)))
-            return fail("the device is not Direct3D 9Ex", E_NOINTERFACE), false;
-        if (!create_d3d11(dev9)) return false;
-        g_out.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &g_out.done9);
+        D3DDEVICE_CREATION_PARAMETERS created = {};
+        dev9->GetCreationParameters(&created);
+        if (!created.hFocusWindow || !IsWindowVisible(created.hFocusWindow)) return false;
+        g_out.dev9 = dev9;
+        dev9->AddRef();
     }
     IDirect3DSurface9 *back = nullptr;
     HRESULT hr = dev9->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
@@ -313,53 +331,66 @@ typedef HRESULT(STDMETHODCALLTYPE *CreateDeviceExFn)(IDirect3D9Ex *, UINT, D3DDE
                                                      D3DDISPLAYMODEEX *, IDirect3DDevice9Ex **);
 enum { VT_RESET = 16, VT_PRESENT = 17, VT_PRESENT_EX = 121, VT_RESET_EX = 132, VT_CREATE_DEVICE = 16, VT_CREATE_DEVICE_EX = 20 };
 
-PresentFn g_present;
-PresentExFn g_present_ex;
-ResetFn g_reset;
-ResetExFn g_reset_ex;
-CreateDeviceFn g_create_device;
-CreateDeviceExFn g_create_device_ex;
+/* Plain and 9Ex objects can have different vtables, so we keep the original function for each vtable and slot, and
+ * look it up from the object we are called with. */
+struct Original {
+    void **vtable;
+    int index;
+    void *function;
+};
+Original g_originals[32];
+int g_original_count;
+CRITICAL_SECTION g_originals_lock;
 
-void *patch(void **vtable, int index, void *hook) {
-    void *old = vtable[index];
-    if (old == hook) return nullptr;
-    DWORD protect;
-    VirtualProtect(&vtable[index], sizeof(void *), PAGE_READWRITE, &protect);
-    vtable[index] = hook;
-    VirtualProtect(&vtable[index], sizeof(void *), protect, &protect);
-    return old;
+void *original(void *object, int index) {
+    void **vtable = *(void ***)object;
+    for (int i = 0; i < g_original_count; i++)
+        if (g_originals[i].vtable == vtable && g_originals[i].index == index) return g_originals[i].function;
+    return nullptr;
+}
+
+void patch(void **vtable, int index, void *hook) {
+    EnterCriticalSection(&g_originals_lock);
+    if (vtable[index] != hook && g_original_count < 32) {
+        g_originals[g_original_count++] = {vtable, index, vtable[index]};
+        DWORD protect;
+        VirtualProtect(&vtable[index], sizeof(void *), PAGE_READWRITE, &protect);
+        vtable[index] = hook;
+        VirtualProtect(&vtable[index], sizeof(void *), protect, &protect);
+    }
+    LeaveCriticalSection(&g_originals_lock);
 }
 
 HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
     if (show_frame(dev)) return S_OK;
-    return g_present(dev, src, dst, window, dirty);
+    return ((PresentFn)original(dev, VT_PRESENT))(dev, src, dst, window, dirty);
 }
 
 HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *dev, const RECT *src, const RECT *dst, HWND window,
                                           const RGNDATA *dirty, DWORD flags) {
     if (show_frame(dev)) return S_OK;
-    return g_present_ex(dev, src, dst, window, dirty, flags);
+    return ((PresentExFn)original(dev, VT_PRESENT_EX))(dev, src, dst, window, dirty, flags);
 }
 
 HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
-    release_size_dependent();
-    return g_reset(dev, params);
+    if (dev == g_out.dev9) release_size_dependent();
+    return ((ResetFn)original(dev, VT_RESET))(dev, params);
 }
 
 HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode) {
-    release_size_dependent();
-    return g_reset_ex(dev, params, mode);
+    if (dev == g_out.dev9) release_size_dependent();
+    return ((ResetExFn)original(dev, VT_RESET_EX))(dev, params, mode);
 }
 
 void hook_device(IDirect3DDevice9 *dev) {
     void **vt = *(void ***)dev;
-    if (void *old = patch(vt, VT_PRESENT, (void *)present_hook)) g_present = (PresentFn)old;
-    if (void *old = patch(vt, VT_RESET, (void *)reset_hook)) g_reset = (ResetFn)old;
+    patch(vt, VT_PRESENT, (void *)present_hook);
+    patch(vt, VT_RESET, (void *)reset_hook);
     IDirect3DDevice9Ex *ex = nullptr;
     if (SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&ex))) {
         void **vtx = *(void ***)ex;
-        if (void *old = patch(vtx, VT_PRESENT_EX, (void *)present_ex_hook)) g_present_ex = (PresentExFn)old;
-        if (void *old = patch(vtx, VT_RESET_EX, (void *)reset_ex_hook)) g_reset_ex = (ResetExFn)old;
+        patch(vtx, VT_PRESENT_EX, (void *)present_ex_hook);
+        patch(vtx, VT_RESET_EX, (void *)reset_ex_hook);
         ex->Release();
     }
     log_line("Hooked the Direct3D 9 device.");
@@ -367,14 +398,14 @@ void hook_device(IDirect3DDevice9 *dev) {
 
 HRESULT STDMETHODCALLTYPE create_device_hook(IDirect3D9 *d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                              D3DPRESENT_PARAMETERS *params, IDirect3DDevice9 **out) {
-    HRESULT hr = g_create_device(d3d, adapter, type, focus, flags, params, out);
+    HRESULT hr = ((CreateDeviceFn)original(d3d, VT_CREATE_DEVICE))(d3d, adapter, type, focus, flags, params, out);
     if (SUCCEEDED(hr) && out && *out) hook_device(*out);
     return hr;
 }
 
 HRESULT STDMETHODCALLTYPE create_device_ex_hook(IDirect3D9Ex *d3d, UINT adapter, D3DDEVTYPE type, HWND focus, DWORD flags,
                                                 D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode, IDirect3DDevice9Ex **out) {
-    HRESULT hr = g_create_device_ex(d3d, adapter, type, focus, flags, params, mode, out);
+    HRESULT hr = ((CreateDeviceExFn)original(d3d, VT_CREATE_DEVICE_EX))(d3d, adapter, type, focus, flags, params, mode, out);
     if (SUCCEEDED(hr) && out && *out) hook_device(*out);
     return hr;
 }
@@ -390,8 +421,7 @@ Create9ExFn g_create9ex;
 
 IDirect3D9 *WINAPI create9_hook(UINT version) {
     IDirect3D9 *d3d = g_create9(version);
-    if (d3d)
-        if (void *old = patch(*(void ***)d3d, VT_CREATE_DEVICE, (void *)create_device_hook)) g_create_device = (CreateDeviceFn)old;
+    if (d3d) patch(*(void ***)d3d, VT_CREATE_DEVICE, (void *)create_device_hook);
     return d3d;
 }
 
@@ -399,8 +429,8 @@ HRESULT WINAPI create9ex_hook(UINT version, IDirect3D9Ex **out) {
     HRESULT hr = g_create9ex(version, out);
     if (SUCCEEDED(hr) && out && *out) {
         void **vt = *(void ***)*out;
-        if (void *old = patch(vt, VT_CREATE_DEVICE_EX, (void *)create_device_ex_hook)) g_create_device_ex = (CreateDeviceExFn)old;
-        if (void *old = patch(vt, VT_CREATE_DEVICE, (void *)create_device_hook)) g_create_device = (CreateDeviceFn)old;
+        patch(vt, VT_CREATE_DEVICE_EX, (void *)create_device_ex_hook);
+        patch(vt, VT_CREATE_DEVICE, (void *)create_device_hook);
     }
     return hr;
 }
@@ -445,6 +475,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         g_dir[n] = 0;
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
+        InitializeCriticalSection(&g_originals_lock);
         if (g_settings.enabled) install();
         else log_line("HDR output off (Enabled = 0).");
     }
