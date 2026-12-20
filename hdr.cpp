@@ -404,6 +404,7 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
 namespace test {
 void after_frame(Source &s, IDirect3DSurface9 *back, HWND override);
 }
+extern DWORD g_last_frame_tick;
 
 bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_out.failed || !g_settings.enabled) return false;
@@ -473,6 +474,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (reporting) report(frame, s, back, override);
     hr = g_out.chain->Present(0, 0);
     if (FAILED(hr)) return back->Release(), fail("Present of the swap chain", hr), false;
+    g_last_frame_tick = GetTickCount();
     if (g_settings.test_start_new_game || g_settings.test_exit_after_seconds > 0) test::after_frame(s, back, override);
     back->Release();
     return true;
@@ -554,6 +556,17 @@ DWORD WINAPI skip_videos(LPVOID) {
     return 0;
 }
 
+/* Closes the game when no frame reached the HDR output for a while after the game started, so a test run never
+ * hangs on a black screen. */
+DWORD WINAPI watchdog(LPVOID) {
+    const DWORD limit = (DWORD)(g_settings.test_exit_after_seconds > 0 ? g_settings.test_exit_after_seconds : 25) * 1000 + 10000;
+    Sleep(limit);
+    if (exiting) return 0;
+    log_line("Test: no frame reached the HDR output for %lu ms; closing the game.", (unsigned long)(GetTickCount() - g_last_frame_tick));
+    TerminateProcess(GetCurrentProcess(), 1);
+    return 0;
+}
+
 /* Called after each frame we show, on the thread that presents. */
 void after_frame(Source &s, IDirect3DSurface9 *back, HWND override) {
     if (exiting) return;
@@ -574,6 +587,7 @@ void after_frame(Source &s, IDirect3DSurface9 *back, HWND override) {
             return;
         }
         log_line("Test: starting a new game from the main menu.");
+        CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
         *(volatile unsigned char *)kMissionPackGame = 0;
         ((void(__thiscall *)(void *))kDoSettingsBeforeStartingAGame)((void *)kMenuManager);
         started_at = GetTickCount();
@@ -631,9 +645,64 @@ void patch(void **vtable, int index, void *hook) {
     LeaveCriticalSection(&g_originals_lock);
 }
 
-HRESULT STDMETHODCALLTYPE present_hook(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
+/* Present and Reset are hooked in their code, not in the vtable: Proper Shaders keeps the functions it read from the
+ * vtable and calls them directly while a game runs, past any vtable hook. Both begin with the hot-patch prologue
+ * "mov edi, edi; push ebp; mov ebp, esp", which we move into a trampoline. Plain and 9Ex devices may use different
+ * functions, so there are two hooks of each. */
+const unsigned char kHotPatch[] = {0x8b, 0xff, 0x55, 0x8b, 0xec};
+
+void *hook_code(void *function, void *hook) {
+    unsigned char *target = (unsigned char *)function;
+    if (std::memcmp(target, kHotPatch, sizeof kHotPatch) != 0) return nullptr;
+    unsigned char *tramp = (unsigned char *)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp) return nullptr;
+    std::memcpy(tramp, target, sizeof kHotPatch);
+    tramp[5] = 0xe9;
+    *(int *)(tramp + 6) = (int)((target + 5) - (tramp + 10));
+    DWORD old;
+    VirtualProtect(target, 5, PAGE_EXECUTE_READWRITE, &old);
+    target[0] = 0xe9;
+    *(int *)(target + 1) = (int)((unsigned char *)hook - (target + 5));
+    VirtualProtect(target, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), target, 5);
+    return tramp;
+}
+
+struct CodeHooks {
+    void *function[2] = {};
+    void *trampoline[2] = {};
+};
+CodeHooks g_present_code, g_reset_code;
+DWORD g_last_frame_tick;
+
+template <int N>
+HRESULT STDMETHODCALLTYPE present_code_hook(IDirect3DDevice9 *dev, const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty) {
     if (show_frame(dev, window)) return S_OK;
-    return ((PresentFn)original(dev, VT_PRESENT))(dev, src, dst, window, dirty);
+    return ((PresentFn)g_present_code.trampoline[N])(dev, src, dst, window, dirty);
+}
+
+template <int N>
+HRESULT STDMETHODCALLTYPE reset_code_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
+    if (Source *s = source_for(dev, false)) release_size_dependent(*s);
+    return ((ResetFn)g_reset_code.trampoline[N])(dev, params);
+}
+
+void hook_in_code(CodeHooks &hooks, void *function, void *const hook[2], const char *name) {
+    EnterCriticalSection(&g_originals_lock);
+    int free_slot = -1;
+    for (int i = 0; i < 2; i++) {
+        if (hooks.function[i] == function) free_slot = -2;
+        if (free_slot == -1 && !hooks.function[i]) free_slot = i;
+    }
+    if (free_slot >= 0) {
+        if (void *tramp = hook_code(function, hook[free_slot])) {
+            hooks.trampoline[free_slot] = tramp;
+            hooks.function[free_slot] = function;
+        } else {
+            log_line("Could not hook %s at %p: it does not start with the hot-patch prologue.", name, function);
+        }
+    }
+    LeaveCriticalSection(&g_originals_lock);
 }
 
 HRESULT STDMETHODCALLTYPE present_ex_hook(IDirect3DDevice9Ex *dev, const RECT *src, const RECT *dst, HWND window,
@@ -677,10 +746,6 @@ HRESULT STDMETHODCALLTYPE create_additional_swapchain_hook(IDirect3DDevice9 *dev
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
-    if (Source *s = source_for(dev, false)) release_size_dependent(*s);
-    return ((ResetFn)original(dev, VT_RESET))(dev, params);
-}
 
 HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode) {
     if (Source *s = source_for(dev, false)) release_size_dependent(*s);
@@ -689,8 +754,10 @@ HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARA
 
 void hook_device(IDirect3DDevice9 *dev) {
     void **vt = *(void ***)dev;
-    patch(vt, VT_PRESENT, (void *)present_hook);
-    patch(vt, VT_RESET, (void *)reset_hook);
+    static void *const present_hooks[2] = {(void *)present_code_hook<0>, (void *)present_code_hook<1>};
+    static void *const reset_hooks[2] = {(void *)reset_code_hook<0>, (void *)reset_code_hook<1>};
+    hook_in_code(g_present_code, vt[VT_PRESENT], present_hooks, "Present");
+    hook_in_code(g_reset_code, vt[VT_RESET], reset_hooks, "Reset");
     patch(vt, VT_CREATE_ADDITIONAL_SWAPCHAIN, (void *)create_additional_swapchain_hook);
     IDirect3DSwapChain9 *chain = nullptr;
     if (SUCCEEDED(dev->GetSwapChain(0, &chain))) {
