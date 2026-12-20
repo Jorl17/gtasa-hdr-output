@@ -401,6 +401,9 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
 }
 
+namespace probe {
+extern DWORD log_from;
+}
 namespace test {
 void after_frame();
 void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
@@ -595,6 +598,7 @@ void after_frame() {
             return;
         }
         log_line("Test: starting a new game from the main menu.");
+        probe::log_from = GetTickCount() + 8000;
         CloseHandle(CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr));
         *(volatile unsigned char *)kMissionPackGame = 0;
         ((void(__thiscall *)(void *))kDoSettingsBeforeStartingAGame)((void *)kMenuManager);
@@ -770,116 +774,88 @@ HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARA
     return ((ResetExFn)original(dev, VT_RESET_EX))(dev, params, mode);
 }
 
-/* Diagnostics in test mode: which textures Proper Shaders' SimulateHDR Composite pass reads. A hook at the start of
- * that pass (ProperShaders.asi 12-26, at the "push [ebp-0x94]" before its SetRenderTarget) marks it; the next draw
- * call on the game device logs the bound textures and the render target. */
+/* Diagnostics in test mode: which textures Proper Shaders binds, by name, and which of them its SimulateHDR
+ * Composite pass reads. We hook ProperShaders.asi 12-26's function that binds a texture to an effect parameter by
+ * name (thiscall: effect, name, texture; ret 8) and a spot at the start of the Composite pass. A few seconds into the
+ * game, each name is logged once with its texture, and the names bound during Composite are marked. */
 namespace probe {
-const DWORD kCompositeRva = 0xb2714;
+const DWORD kCompositeRva = 0xb2714, kSetTextureRva = 0xfea80;
 const unsigned char kCompositeCode[] = {0xff, 0xb5, 0x6c, 0xff, 0xff, 0xff};
-volatile bool in_composite = false;
-int logged = 0;
-IDirect3DDevice9 *game_device = nullptr;
+const unsigned char kSetTextureCode[] = {0x55, 0x8b, 0xec, 0x53, 0x56, 0x57};
+volatile int composite_calls_left = 0;
+DWORD log_from = 0;
+char seen[64][48];
+int seen_count = 0;
 
-extern "C" void __cdecl composite_begin(unsigned char *ebp) {
-    (void)ebp;
-    in_composite = true;
-}
+extern "C" void __cdecl composite_begin(unsigned char *) { composite_calls_left = 16; }
 
-void describe(const char *what, IDirect3DBaseTexture9 *base) {
-    if (!base) return;
-    IDirect3DTexture9 *t = nullptr;
-    if (SUCCEEDED(base->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&t))) {
-        D3DSURFACE_DESC d;
-        t->GetLevelDesc(0, &d);
-        log_line("Composite: %s %p %ux%u format %d usage 0x%lX", what, (void *)t, d.Width, d.Height, (int)d.Format, (unsigned long)d.Usage);
-        t->Release();
-    } else {
-        log_line("Composite: %s %p (not a 2D texture)", what, (void *)base);
-    }
-}
+typedef void(__fastcall *SetTextureFn)(void *, void *, const char *, IDirect3DBaseTexture9 *);
+SetTextureFn set_texture_original;
 
-void on_draw(IDirect3DDevice9 *dev) {
-    if (!in_composite || dev != game_device) return;
-    in_composite = false;
-    if (++logged > 3 && logged % 600 != 0) return;
-    IDirect3DSurface9 *rt = nullptr;
-    if (SUCCEEDED(dev->GetRenderTarget(0, &rt))) {
-        D3DSURFACE_DESC d;
-        rt->GetDesc(&d);
-        log_line("Composite draw %d: render target %p %ux%u format %d", logged, (void *)rt, d.Width, d.Height, (int)d.Format);
-        rt->Release();
-    }
-    for (DWORD stage = 0; stage < 8; stage++) {
-        IDirect3DBaseTexture9 *t = nullptr;
-        if (SUCCEEDED(dev->GetTexture(stage, &t)) && t) {
-            char what[32];
-            std::snprintf(what, sizeof what, "stage %lu", (unsigned long)stage);
-            describe(what, t);
-            t->Release();
+void __fastcall set_texture_hook(void *effect, void *edx, const char *name, IDirect3DBaseTexture9 *tex) {
+    bool in_composite = composite_calls_left > 0;
+    if (in_composite) composite_calls_left--;
+    if (log_from && GetTickCount() > log_from && name && seen_count < 64) {
+        char key[48];
+        std::snprintf(key, sizeof key, "%s%s", in_composite ? "C:" : "", name);
+        bool known = false;
+        for (int i = 0; i < seen_count && !known; i++) known = std::strcmp(seen[i], key) == 0;
+        if (!known) {
+            std::strcpy(seen[seen_count++], key);
+            IDirect3DTexture9 *t = nullptr;
+            D3DSURFACE_DESC d = {};
+            if (tex && SUCCEEDED(tex->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&t))) {
+                t->GetLevelDesc(0, &d);
+                t->Release();
+            }
+            log_line("Texture %s%s = %p %ux%u format %d", in_composite ? "[Composite] " : "", name, (void *)tex, d.Width, d.Height, (int)d.Format);
         }
     }
+    set_texture_original(effect, edx, name, tex);
 }
 
-typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT);
-typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
-typedef HRESULT(STDMETHODCALLTYPE *DrawPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, const void *, UINT);
-typedef HRESULT(STDMETHODCALLTYPE *DrawIndexedPrimitiveUPFn)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void *, D3DFORMAT, const void *, UINT);
-void *tramp_draw, *tramp_draw_indexed, *tramp_draw_up, *tramp_draw_indexed_up;
-
-HRESULT STDMETHODCALLTYPE draw(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, UINT b) {
-    on_draw(d);
-    return ((DrawPrimitiveFn)tramp_draw)(d, t, a, b);
-}
-HRESULT STDMETHODCALLTYPE draw_indexed(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, INT a, UINT b, UINT c, UINT e, UINT f) {
-    on_draw(d);
-    return ((DrawIndexedPrimitiveFn)tramp_draw_indexed)(d, t, a, b, c, e, f);
-}
-HRESULT STDMETHODCALLTYPE draw_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, const void *v, UINT stride) {
-    on_draw(d);
-    return ((DrawPrimitiveUPFn)tramp_draw_up)(d, t, a, v, stride);
-}
-HRESULT STDMETHODCALLTYPE draw_indexed_up(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, UINT a, UINT b, UINT c, const void *i, D3DFORMAT f,
-                                          const void *v, UINT stride) {
-    on_draw(d);
-    return ((DrawIndexedPrimitiveUPFn)tramp_draw_indexed_up)(d, t, a, b, c, i, f, v, stride);
-}
-
-void install(IDirect3DDevice9 *dev) {
-    if (game_device) return;
-    game_device = dev;
-    void **vt = *(void ***)dev;
-    tramp_draw = hook_code(vt[81], (void *)draw);
-    tramp_draw_indexed = hook_code(vt[82], (void *)draw_indexed);
-    tramp_draw_up = hook_code(vt[83], (void *)draw_up);
-    tramp_draw_indexed_up = hook_code(vt[84], (void *)draw_indexed_up);
-    HMODULE ps = GetModuleHandleA("ProperShaders.asi");
-    unsigned char *at = ps ? (unsigned char *)ps + kCompositeRva : nullptr;
-    if (!at || std::memcmp(at, kCompositeCode, sizeof kCompositeCode) != 0)
-        return log_line("Probe: the Composite pass of ProperShaders.asi is not where we expect it.");
-    /* pushad; pushfd; push ebp; call composite_begin; add esp, 4; popfd; popad; push [ebp-0x94]; jmp back */
-    unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+unsigned char *jump_stub(unsigned char *at, const unsigned char *code, size_t size, void *call_first) {
+    /* pushad; pushfd; push ebp; call call_first; add esp, 4; popfd; popad; <moved code>; jmp back. With call_first
+     * null, only the moved code and the jump back: a trampoline. */
+    unsigned char *stub = (unsigned char *)VirtualAlloc(nullptr, 48, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     unsigned char *p = stub;
-    *p++ = 0x60;
-    *p++ = 0x9c;
-    *p++ = 0x55;
-    *p++ = 0xe8;
-    *(int *)p = (int)((unsigned char *)(void *)composite_begin - (p + 4));
-    p += 4;
-    *p++ = 0x83, *p++ = 0xc4, *p++ = 0x04;
-    *p++ = 0x9d;
-    *p++ = 0x61;
-    std::memcpy(p, kCompositeCode, sizeof kCompositeCode);
-    p += sizeof kCompositeCode;
+    if (call_first) {
+        *p++ = 0x60, *p++ = 0x9c, *p++ = 0x55, *p++ = 0xe8;
+        *(int *)p = (int)((unsigned char *)call_first - (p + 4));
+        p += 4;
+        *p++ = 0x83, *p++ = 0xc4, *p++ = 0x04, *p++ = 0x9d, *p++ = 0x61;
+    }
+    std::memcpy(p, code, size);
+    p += size;
     *p++ = 0xe9;
-    *(int *)p = (int)((at + sizeof kCompositeCode) - (p + 4));
+    *(int *)p = (int)((at + size) - (p + 4));
+    return stub;
+}
+
+void jump_to(unsigned char *at, size_t size, void *to) {
     DWORD old;
-    VirtualProtect(at, sizeof kCompositeCode, PAGE_EXECUTE_READWRITE, &old);
+    VirtualProtect(at, size, PAGE_EXECUTE_READWRITE, &old);
     at[0] = 0xe9;
-    *(int *)(at + 1) = (int)(stub - (at + 5));
-    at[5] = 0x90;
-    VirtualProtect(at, sizeof kCompositeCode, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), at, sizeof kCompositeCode);
-    log_line("Probe: watching the Composite pass of SimulateHDR.");
+    *(int *)(at + 1) = (int)((unsigned char *)to - (at + 5));
+    for (size_t i = 5; i < size; i++) at[i] = 0x90;
+    VirtualProtect(at, size, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, size);
+}
+
+void install(IDirect3DDevice9 *) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    HMODULE ps = GetModuleHandleA("ProperShaders.asi");
+    unsigned char *composite = ps ? (unsigned char *)ps + kCompositeRva : nullptr;
+    unsigned char *set_texture = ps ? (unsigned char *)ps + kSetTextureRva : nullptr;
+    if (!composite || std::memcmp(composite, kCompositeCode, sizeof kCompositeCode) != 0 ||
+        std::memcmp(set_texture, kSetTextureCode, sizeof kSetTextureCode) != 0)
+        return log_line("Probe: ProperShaders.asi is not the version we know.");
+    jump_to(composite, sizeof kCompositeCode, jump_stub(composite, kCompositeCode, sizeof kCompositeCode, (void *)composite_begin));
+    set_texture_original = (SetTextureFn)(void *)jump_stub(set_texture, kSetTextureCode, sizeof kSetTextureCode, nullptr);
+    jump_to(set_texture, sizeof kSetTextureCode, (void *)set_texture_hook);
+    log_line("Probe: watching Proper Shaders' texture bindings.");
 }
 } // namespace probe
 
