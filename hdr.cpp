@@ -402,7 +402,8 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
 }
 
 namespace test {
-void after_frame(Source &s, IDirect3DSurface9 *back, HWND override);
+void after_frame();
+void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
 }
 extern DWORD g_last_frame_tick;
 
@@ -472,10 +473,11 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     g_out.ctx->PSSetShaderResources(0, 1, &none);
     rtv->Release();
     if (reporting) report(frame, s, back, override);
+    if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
     hr = g_out.chain->Present(0, 0);
     if (FAILED(hr)) return back->Release(), fail("Present of the swap chain", hr), false;
     g_last_frame_tick = GetTickCount();
-    if (g_settings.test_start_new_game || g_settings.test_exit_after_seconds > 0) test::after_frame(s, back, override);
+    if (g_settings.test_start_new_game || g_settings.test_exit_after_seconds > 0) test::after_frame();
     back->Release();
     return true;
 }
@@ -498,19 +500,25 @@ bool exiting = false;
 /* Write the HDR output, mapped back to SDR (paper white = 255) and shrunk to a quarter, as a 24-bit BMP. */
 void save_picture(const char *path) {
     ID3D11Texture2D *target = nullptr, *staging = nullptr;
-    if (FAILED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) return;
+    HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
+    if (FAILED(hr)) return log_line("Test: GetBuffer for the picture failed (0x%08lX).", (unsigned long)hr);
     D3D11_TEXTURE2D_DESC td;
     target->GetDesc(&td);
     td.Usage = D3D11_USAGE_STAGING;
     td.BindFlags = 0;
     td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     td.MiscFlags = 0;
-    if (SUCCEEDED(g_out.dev11->CreateTexture2D(&td, nullptr, &staging))) {
+    hr = g_out.dev11->CreateTexture2D(&td, nullptr, &staging);
+    if (FAILED(hr)) log_line("Test: creating the staging texture failed (0x%08lX).", (unsigned long)hr);
+    if (SUCCEEDED(hr)) {
         g_out.ctx->CopyResource(staging, target);
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+        hr = g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m);
+        if (FAILED(hr)) log_line("Test: mapping the staging texture failed (0x%08lX).", (unsigned long)hr);
+        if (SUCCEEDED(hr)) {
             const int step = 4, w = (int)td.Width / step, h = (int)td.Height / step, row = (w * 3 + 3) & ~3;
             FILE *f = std::fopen(path, "wb");
+            if (!f) log_line("Test: could not create %s.", path);
             if (f) {
                 unsigned char header[54] = {'B', 'M'};
                 *(DWORD *)(header + 2) = 54 + row * h;
@@ -568,7 +576,7 @@ DWORD WINAPI watchdog(LPVOID) {
 }
 
 /* Called after each frame we show, on the thread that presents. */
-void after_frame(Source &s, IDirect3DSurface9 *back, HWND override) {
+void after_frame() {
     if (exiting) return;
     if (g_settings.test_start_new_game && !started_at) {
         if (!*(volatile bool *)kMenuActive) {
@@ -594,13 +602,19 @@ void after_frame(Source &s, IDirect3DSurface9 *back, HWND override) {
         return;
     }
     if (!started_at) started_at = GetTickCount();
-    if (g_settings.test_exit_after_seconds <= 0 || GetTickCount() - started_at < (DWORD)g_settings.test_exit_after_seconds * 1000) return;
+}
+
+/* Called with the HDR output drawn and not yet presented: a flip swap chain discards the buffer's content at Present.
+ * When the test time is up, writes the report and the picture and closes the game. */
+void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
+    if (exiting || !started_at || g_settings.test_exit_after_seconds <= 0) return;
+    if (GetTickCount() - started_at < (DWORD)g_settings.test_exit_after_seconds * 1000) return;
     exiting = true;
     report(-1, s, back, override);
     char path[MAX_PATH];
     std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.test.bmp", g_dir);
     save_picture(path);
-    log_line("Test: saved the HDR output as AppRecipes.HdrOutput.test.bmp; closing the game.");
+    log_line("Test: wrote the report and the picture; closing the game.");
     TerminateProcess(GetCurrentProcess(), 0);
 }
 } // namespace test
