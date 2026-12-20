@@ -611,8 +611,12 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
     if (GetTickCount() - started_at < (DWORD)g_settings.test_exit_after_seconds * 1000) return;
     exiting = true;
     report(-1, s, back, override);
+    /* In the game folder: ModLoader does not let a plugin create new files in its mod folder. */
     char path[MAX_PATH];
-    std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.test.bmp", g_dir);
+    DWORD n = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    while (n > 0 && path[n - 1] != '\\') n--;
+    path[n] = 0;
+    std::strncat(path, "AppRecipes.HdrOutput.test.bmp", MAX_PATH - n - 1);
     save_picture(path);
     log_line("Test: wrote the report and the picture; closing the game.");
     TerminateProcess(GetCurrentProcess(), 0);
