@@ -101,8 +101,9 @@ Texture2D<float4> frame : register(t0);
 Texture2D<float4> scene : register(t1);
 Texture2D<float4> ratio_mid : register(t2);
 Texture2D<float4> ratio_high : register(t3);
+Texture2D<float4> fit_state : register(t4);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float2 pad; };
+cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad; };
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -130,6 +131,24 @@ Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
     return r;
 }
 
+// Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones and the bright
+// areas below white, and blended into the last fit by `blend` per frame, so it glides instead of jumping as the view
+// changes. Output (log c, p, valid, 0). With too few bright samples the exponent keeps its last value.
+float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    float4 last = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
+    if (a.z < 0.01) return last;
+    float ls_m = a.x / a.z, lh_m = a.y / a.z;
+    float p = last.z > 0.5 ? last.y : 1.0;
+    if (b.z > 0.002) {
+        float ls_h = b.x / b.z, lh_h = b.y / b.z;
+        if (lh_h - lh_m > 0.1) p = clamp((ls_h - ls_m) / (lh_h - lh_m), 0.5, 4.0);
+    }
+    float4 now = float4(ls_m - p * lh_m, p, 1.0, 0.0);
+    return last.z > 0.5 ? lerp(last, now, blend) : now;
+}
+
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 c = srgb_to_linear(saturate(frame.Sample(point_sampler, uv).rgb));
     float ys = luma(c);
@@ -139,17 +158,11 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
     if (use_scene > 2.5) return float4(c * paper, 1.0);                     // off: the SDR picture unchanged
     if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
-    if (use_scene > 0.5 && has_scene > 0.5 && a.z > 1e-6) {
-        // Real HDR: Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones
-        // and the bright areas below white, continued past white. A bright pixel shows as bright as that curve says,
-        // up to the peak. Midtones and colours stay as Proper Shaders made them.
-        float ls_m = a.x / a.z, lh_m = a.y / a.z;
-        float p = 1.0;
-        if (b.z > 1e-6) {
-            float ls_h = b.x / b.z, lh_h = b.y / b.z;
-            if (lh_h - lh_m > 0.1) p = clamp((ls_h - ls_m) / (lh_h - lh_m), 0.5, 4.0);
-        }
-        float log_c = ls_m - p * lh_m;
+    float4 fit = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
+    if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5) {
+        // Real HDR: Proper Shaders' curve (see ps_fit), continued past white. A bright pixel shows as bright as that
+        // curve says, up to the peak. Midtones and colours stay as Proper Shaders made them.
+        float p = fit.y, log_c = fit.x;
         float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0));
         float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
@@ -201,7 +214,12 @@ struct Output {
     ID3D11PixelShader *ps = nullptr;
     ID3D11SamplerState *sampler = nullptr;
     ID3D11Buffer *tone = nullptr;
-    ID3D11PixelShader *ps_ratio = nullptr;
+    ID3D11PixelShader *ps_ratio = nullptr, *ps_fit = nullptr;
+    ID3D11Texture2D *fit[2] = {};
+    ID3D11RenderTargetView *fit_rtv[2] = {};
+    ID3D11ShaderResourceView *fit_view[2] = {};
+    int fit_current = 0;
+    LARGE_INTEGER last_fit_time = {};
     ID3D11Texture2D *ratio = nullptr, *ratio_high = nullptr;
     ID3D11RenderTargetView *ratio_rtv = nullptr, *ratio_high_rtv = nullptr;
     ID3D11ShaderResourceView *ratio_view = nullptr, *ratio_high_view = nullptr;
@@ -333,6 +351,21 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &code, &errors);
     if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps);
     release(code);
+    if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps_fit", "ps_5_0", 0, 0, &code, &errors);
+    if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps_fit);
+    release(code);
+    for (int i = 0; i < 2 && SUCCEEDED(hr); i++) {
+        D3D11_TEXTURE2D_DESC fd = {};
+        fd.Width = fd.Height = fd.MipLevels = fd.ArraySize = 1;
+        fd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        fd.SampleDesc.Count = 1;
+        fd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        const float zero[4] = {};
+        D3D11_SUBRESOURCE_DATA init = {zero, 16, 16};
+        hr = g_out.dev11->CreateTexture2D(&fd, &init, &g_out.fit[i]);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.fit[i], nullptr, &g_out.fit_rtv[i]);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.fit[i], nullptr, &g_out.fit_view[i]);
+    }
     if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps_ratio", "ps_5_0", 0, 0, &code, &errors);
     if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps_ratio);
     release(code);
@@ -707,7 +740,14 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         tone[3] = scene ? 1.0f : 0.0f;
         tone[4] = (float)(g_out.ratio_mips ? g_out.ratio_mips - 1 : 0);
         tone[5] = (float)mode;
-        tone[6] = tone[7] = 0.0f;
+        /* How much of a new fit to take this frame: a time constant of half a second, whatever the frame rate. */
+        LARGE_INTEGER now, frequency;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&frequency);
+        double seconds = g_out.last_fit_time.QuadPart ? (double)(now.QuadPart - g_out.last_fit_time.QuadPart) / frequency.QuadPart : 1.0;
+        if (measure) g_out.last_fit_time = now;
+        tone[6] = (float)(1.0 - std::exp(-std::min(seconds, 1.0) / 0.5));
+        tone[7] = 0.0f;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -728,17 +768,30 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         g_out.ctx->GenerateMips(g_out.ratio_view);
         g_out.ctx->GenerateMips(g_out.ratio_high_view);
+        /* Blend the new fit into the last one: read fit[current], write fit[other], then swap. */
+        int other = 1 - g_out.fit_current;
+        D3D11_VIEWPORT fvp = {0, 0, 1, 1, 0, 1};
+        ID3D11ShaderResourceView *fit_inputs[5] = {nullptr, nullptr, g_out.ratio_view, g_out.ratio_high_view, g_out.fit_view[g_out.fit_current]};
+        g_out.ctx->OMSetRenderTargets(1, &g_out.fit_rtv[other], nullptr);
+        g_out.ctx->RSSetViewports(1, &fvp);
+        g_out.ctx->PSSetShader(g_out.ps_fit, nullptr, 0);
+        g_out.ctx->PSSetShaderResources(0, 5, fit_inputs);
+        g_out.ctx->Draw(3, 0);
+        g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView *none5[5] = {};
+        g_out.ctx->PSSetShaderResources(0, 5, none5);
+        g_out.fit_current = other;
     }
     D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_out.ctx->RSSetViewports(1, &vp);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    ID3D11ShaderResourceView *inputs[4] = {frame, scene, scene ? g_out.ratio_view : nullptr,
-                                            scene ? g_out.ratio_high_view : nullptr};
-    g_out.ctx->PSSetShaderResources(0, 4, inputs);
+    ID3D11ShaderResourceView *inputs[5] = {frame, scene, scene ? g_out.ratio_view : nullptr,
+                                            scene ? g_out.ratio_high_view : nullptr, g_out.fit_view[g_out.fit_current]};
+    g_out.ctx->PSSetShaderResources(0, 5, inputs);
     g_out.ctx->Draw(3, 0);
-    ID3D11ShaderResourceView *none[4] = {};
-    g_out.ctx->PSSetShaderResources(0, 4, none);
+    ID3D11ShaderResourceView *none[5] = {};
+    g_out.ctx->PSSetShaderResources(0, 5, none);
     rtv->Release();
     return true;
 }
