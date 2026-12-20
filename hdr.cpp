@@ -49,9 +49,11 @@ void log_line(const char *format, ...) {
 struct Settings {
     bool enabled = true;
     int mode = 1; // 1: highlights from Proper Shaders' scene; 0: expand the SDR picture
+    int toggle_key = VK_F9;
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
-    bool debug_fake_scene = false; // use the finished frame as the scene, to test the scene path without Proper Shaders
+    bool debug_fake_scene = false;
+    int test_toggle_every_frames = 0; // test: switch as with the toggle key every N frames // use the finished frame as the scene, to test the scene path without Proper Shaders
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
     float highlight_power = 4.0f;
@@ -69,6 +71,7 @@ void read_settings() {
     std::snprintf(ini, sizeof ini, "%sAppRecipes.HdrOutput.ini", g_dir);
     g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
     g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
+    g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
@@ -76,6 +79,7 @@ void read_settings() {
     g_settings.test_start_new_game = GetPrivateProfileIntA("Test", "StartNewGame", 0, ini) != 0;
     g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
     g_settings.debug_fake_scene = GetPrivateProfileIntA("Test", "FakeScene", 0, ini) != 0;
+    g_settings.test_toggle_every_frames = (int)GetPrivateProfileIntA("Test", "ToggleEveryFrames", 0, ini);
 }
 
 const char kShader[] = R"(
@@ -170,6 +174,7 @@ struct Source {
 /* Everything we create: the Direct3D 11 side, the HDR swap chain, and one Source per presenting device. */
 struct Output {
     bool failed = false;
+    bool off = false; // switched off with the toggle key: no swap chain, nothing copied, Direct3D 9 shows the frames
     HWND window = nullptr;
     Source sources[4];
     Source *shown = nullptr;
@@ -239,6 +244,41 @@ void fail(const char *what, HRESULT hr) {
     g_out.failed = true;
 }
 
+/* The HDR swap chain on the game window: 16-bit float, scRGB. Created again when the HDR output is switched back on. */
+bool create_swapchain() {
+    IDXGIDevice *dxgi = nullptr;
+    IDXGIAdapter *adapter = nullptr;
+    IDXGIFactory2 *factory = nullptr;
+    HRESULT hr = g_out.dev11->QueryInterface(__uuidof(IDXGIDevice), (void **)&dxgi);
+    if (SUCCEEDED(hr)) hr = dxgi->GetAdapter(&adapter);
+    if (SUCCEEDED(hr)) hr = adapter->GetParent(__uuidof(IDXGIFactory2), (void **)&factory);
+    release(adapter);
+    release(dxgi);
+    if (FAILED(hr)) return fail("finding the DXGI factory", hr), false;
+    RECT client;
+    GetClientRect(g_out.window, &client);
+    DXGI_SWAP_CHAIN_DESC1 desc = {};
+    desc.Width = client.right > 0 ? client.right : 1;
+    desc.Height = client.bottom > 0 ? client.bottom : 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    hr = factory->CreateSwapChainForHwnd(g_out.dev11, g_out.window, &desc, nullptr, nullptr, &g_out.chain);
+    if (SUCCEEDED(hr)) factory->MakeWindowAssociation(g_out.window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
+    release(factory);
+    if (FAILED(hr)) return fail("CreateSwapChainForHwnd", hr), false;
+    IDXGISwapChain3 *chain3 = nullptr;
+    if (SUCCEEDED(g_out.chain->QueryInterface(__uuidof(IDXGISwapChain3), (void **)&chain3))) {
+        hr = chain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+        chain3->Release();
+        if (FAILED(hr)) return fail("SetColorSpace1 (scRGB)", hr), false;
+    }
+    return true;
+}
+
 bool create_d3d11(IDirect3DDevice9 *dev9) {
     D3DDEVICE_CREATION_PARAMETERS created = {};
     dev9->GetCreationParameters(&created);
@@ -264,28 +304,8 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     release(adapter);
     if (FAILED(hr)) return release(factory), fail("D3D11CreateDevice", hr), false;
 
-    RECT client;
-    GetClientRect(g_out.window, &client);
-    DXGI_SWAP_CHAIN_DESC1 desc = {};
-    desc.Width = client.right > 0 ? client.right : 1;
-    desc.Height = client.bottom > 0 ? client.bottom : 1;
-    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    desc.SampleDesc.Count = 1;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    hr = factory->CreateSwapChainForHwnd(g_out.dev11, g_out.window, &desc, nullptr, nullptr, &g_out.chain);
-    if (SUCCEEDED(hr)) factory->MakeWindowAssociation(g_out.window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     release(factory);
-    if (FAILED(hr)) return fail("CreateSwapChainForHwnd", hr), false;
-
-    IDXGISwapChain3 *chain3 = nullptr;
-    if (SUCCEEDED(g_out.chain->QueryInterface(__uuidof(IDXGISwapChain3), (void **)&chain3))) {
-        hr = chain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-        chain3->Release();
-        if (FAILED(hr)) return fail("SetColorSpace1 (scRGB)", hr), false;
-    }
+    if (!create_swapchain()) return false;
 
     HMODULE compiler = LoadLibraryA("d3dcompiler_47.dll");
     D3DCompileFn compile = compiler ? (D3DCompileFn)(void *)GetProcAddress(compiler, "D3DCompile") : nullptr;
@@ -423,7 +443,7 @@ void release_scene9() {
 
 /* On the thread that runs the Composite pass. */
 void copy_scene() {
-    if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled) return;
+    if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled || g_out.off || g_settings.mode != 1) return;
     EnterCriticalSection(&g_scene.lock);
     IDirect3DTexture9 *proper = nullptr;
     if (SUCCEEDED(g_scene.proper->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&proper))) {
@@ -675,8 +695,55 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
 }
 extern DWORD g_last_frame_tick;
 
+/* The toggle key cycles: highlights from the scene, stretched picture, off. Off releases the swap chain, so the game
+ * shows its frames through Direct3D 9 as without this add-on. The game's help box says what is on. */
+void tell(const char *text) {
+    static const unsigned char kSetHelpMessageStart[] = {0xa0, 0xc0, 0xae, 0xba, 0x00, 0x84, 0xc0};
+    static char message[96];
+    log_line("%s", text);
+    const uintptr_t set_help_message = 0x588BE0, game_state = 0xC8D4C0, game_state_idle = 9;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void *)game_state, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) return; // not the game
+    if (*(volatile int *)game_state != (int)game_state_idle || GetCurrentThreadId() != g_main_thread) return;
+    if (std::memcmp((const void *)set_help_message, kSetHelpMessageStart, sizeof kSetHelpMessageStart) != 0) return;
+    std::snprintf(message, sizeof message, "%s", text);
+    ((void(__cdecl *)(const char *, bool, bool, bool))set_help_message)(message, true, false, false);
+}
+
+void toggle() {
+    if (g_out.off) {
+        g_out.off = false;
+        g_settings.mode = 1;
+        tell("HDR: real, from the scene");
+    } else if (g_settings.mode == 1) {
+        g_settings.mode = 0;
+        tell("HDR: stretched");
+    } else {
+        g_out.off = true;
+        if (g_out.ctx) {
+            g_out.ctx->ClearState();
+            g_out.ctx->Flush();
+        }
+        release(g_out.chain);
+        tell("HDR: off");
+    }
+}
+
+void check_toggle_key() {
+    static bool was_down = false;
+    static int frames = 0;
+    if (g_settings.test_toggle_every_frames > 0 && ++frames % g_settings.test_toggle_every_frames == 0) return toggle();
+    bool down = (GetAsyncKeyState(g_settings.toggle_key) & 0x8000) != 0;
+    if (down == was_down) return;
+    was_down = down;
+    if (down && g_out.window && GetForegroundWindow() == GetAncestor(g_out.window, GA_ROOT)) toggle();
+}
+
 bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_out.failed || !g_settings.enabled) return false;
+    check_toggle_key();
+    if (g_out.off) return false;
+    if (g_out.dev11 && !g_out.chain && !create_swapchain()) return false;
     HWND window = present_window(dev9, override);
     if (!g_out.window) {
         /* The game window: the first visible window a device presents to. */
