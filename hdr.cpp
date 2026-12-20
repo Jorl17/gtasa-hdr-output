@@ -76,8 +76,10 @@ void read_settings() {
 
 const char kShader[] = R"(
 Texture2D<float4> frame : register(t0);
+Texture2D<float4> scene : register(t1);
+Texture2D<float2> ratio : register(t2);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float pad; };
+cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float3 pad; };
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -88,14 +90,34 @@ float3 srgb_to_linear(float3 c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
 }
 
+float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// For the exposure: in the midtones, how bright the finished picture is per unit of Proper Shaders' scene.
+float2 ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
+    float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
+    float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
+    return float2(m * ys / max(yh, 1e-4), m);
+}
+
 float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float3 c = srgb_to_linear(saturate(frame.Sample(point_sampler, uv).rgb));
-    float y = dot(c, float3(0.2126, 0.7152, 0.0722));
-    // paper * y * (1 + s * y^power), with s so that white reaches the peak: midtones stay at paper white,
-    // highlights rise towards the peak.
-    float s = peak / paper - 1.0;
-    float scale = paper * (1.0 + s * pow(max(y, 0.0), power));
-    return float4(c * scale, 1.0);
+    float ys = luma(c);
+    float top = peak / paper;
+    float gain;
+    float2 a = ratio.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    if (has_scene > 0.5 && a.y > 1e-6) {
+        // Real HDR: the scene's own brightness, at the exposure of the finished picture, decides how far a highlight
+        // rises above paper white. Midtones and colours stay as Proper Shaders made them.
+        float k = a.x / a.y;
+        float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0)) * k;
+        float w = smoothstep(0.35, 0.85, ys);
+        gain = lerp(1.0, clamp(yh / max(ys, 1e-4), 1.0, top), w);
+    } else {
+        // Stage 1: expand the SDR picture.
+        gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
+    }
+    return float4(c * paper * gain, 1.0);
 }
 )";
 
@@ -136,6 +158,11 @@ struct Output {
     ID3D11PixelShader *ps = nullptr;
     ID3D11SamplerState *sampler = nullptr;
     ID3D11Buffer *tone = nullptr;
+    ID3D11PixelShader *ps_ratio = nullptr;
+    ID3D11Texture2D *ratio = nullptr;
+    ID3D11RenderTargetView *ratio_rtv = nullptr;
+    ID3D11ShaderResourceView *ratio_view = nullptr;
+    UINT ratio_mips = 0;
 };
 Output g_out;
 
@@ -248,6 +275,27 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps", "ps_5_0", 0, 0, &code, &errors);
     if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps);
     release(code);
+    if (SUCCEEDED(hr)) hr = compile(kShader, sizeof kShader - 1, "hdr", nullptr, nullptr, "ps_ratio", "ps_5_0", 0, 0, &code, &errors);
+    if (SUCCEEDED(hr)) hr = g_out.dev11->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &g_out.ps_ratio);
+    release(code);
+    if (SUCCEEDED(hr)) {
+        D3D11_TEXTURE2D_DESC rd = {};
+        rd.Width = 256;
+        rd.Height = 128;
+        rd.MipLevels = 0;
+        rd.ArraySize = 1;
+        rd.Format = DXGI_FORMAT_R32G32_FLOAT;
+        rd.SampleDesc.Count = 1;
+        rd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        rd.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        hr = g_out.dev11->CreateTexture2D(&rd, nullptr, &g_out.ratio);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateRenderTargetView(g_out.ratio, nullptr, &g_out.ratio_rtv);
+        if (SUCCEEDED(hr)) hr = g_out.dev11->CreateShaderResourceView(g_out.ratio, nullptr, &g_out.ratio_view);
+        if (SUCCEEDED(hr)) {
+            g_out.ratio->GetDesc(&rd);
+            g_out.ratio_mips = rd.MipLevels;
+        }
+    }
     if (errors) log_line("Shader compiler: %s", (const char *)errors->GetBufferPointer());
     release(errors);
     if (FAILED(hr)) return fail("compiling the shaders", hr), false;
@@ -257,7 +305,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
-    buffer.ByteWidth = 16;
+    buffer.ByteWidth = 32;
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -318,6 +366,101 @@ bool ensure_size(Source &s, UINT width, UINT height) {
 }
 
 /* Returns true when we showed the frame, so Direct3D 9 must not. */
+/* Proper Shaders' 16-bit scene before tone mapping (its texture HdrSceneTex), copied at the start of the SimulateHDR
+ * Composite pass into a texture shared with Direct3D 11. */
+struct Scene {
+    IDirect3DDevice9 *dev9 = nullptr;           // the game's device
+    IDirect3DBaseTexture9 *proper = nullptr;    // HdrSceneTex as last bound, not referenced
+    IDirect3DTexture9 *shared9 = nullptr;
+    IDirect3DSurface9 *shared9_surface = nullptr;
+    IDirect3DQuery9 *done9 = nullptr;
+    HANDLE handle = nullptr, opened_handle = nullptr;
+    UINT width = 0, height = 0;
+    volatile bool copied = false, failed = false;
+    ID3D11Texture2D *tex11 = nullptr;
+    ID3D11ShaderResourceView *view = nullptr;
+    CRITICAL_SECTION lock;
+};
+Scene g_scene;
+
+void release_scene9() {
+    EnterCriticalSection(&g_scene.lock);
+    g_scene.copied = false;
+    release(g_scene.done9);
+    release(g_scene.shared9_surface);
+    release(g_scene.shared9);
+    g_scene.handle = nullptr;
+    g_scene.width = g_scene.height = 0;
+    g_scene.proper = nullptr;
+    LeaveCriticalSection(&g_scene.lock);
+}
+
+/* On the thread that runs the Composite pass. */
+void copy_scene() {
+    if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled) return;
+    EnterCriticalSection(&g_scene.lock);
+    IDirect3DTexture9 *proper = nullptr;
+    if (SUCCEEDED(g_scene.proper->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&proper))) {
+        D3DSURFACE_DESC d;
+        proper->GetLevelDesc(0, &d);
+        if (!g_scene.shared9 || g_scene.width != d.Width || g_scene.height != d.Height) {
+            release(g_scene.done9);
+            release(g_scene.shared9_surface);
+            release(g_scene.shared9);
+            g_scene.handle = nullptr;
+            find_share_flag();
+            DWORD *flag = share_flag_found() ? share_flag_in(g_scene.dev9) : nullptr;
+            DWORD before = flag ? *flag : 0;
+            if (flag) *flag = share_flag_value();
+            HRESULT hr = g_scene.dev9->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
+                                                      D3DPOOL_DEFAULT, &g_scene.shared9, &g_scene.handle);
+            if (flag) *flag = before;
+            if (FAILED(hr)) {
+                log_line("Real HDR off: creating the shared scene texture failed (0x%08lX); using the expanded picture.", (unsigned long)hr);
+                g_scene.failed = true;
+            } else {
+                g_scene.shared9->GetSurfaceLevel(0, &g_scene.shared9_surface);
+                g_scene.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &g_scene.done9);
+                g_scene.width = d.Width;
+                g_scene.height = d.Height;
+                log_line("Real HDR: copying Proper Shaders' scene, %ux%u, format %d.", d.Width, d.Height, (int)d.Format);
+            }
+        }
+        IDirect3DSurface9 *src = nullptr;
+        if (g_scene.shared9_surface && SUCCEEDED(proper->GetSurfaceLevel(0, &src))) {
+            if (SUCCEEDED(g_scene.dev9->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE))) {
+                if (g_scene.done9) g_scene.done9->Issue(D3DISSUE_END);
+                g_scene.copied = true;
+            }
+            src->Release();
+        }
+        proper->Release();
+    }
+    LeaveCriticalSection(&g_scene.lock);
+}
+
+/* On the thread that presents: wait for the last copy, open it in Direct3D 11 when it is new, and return its view. */
+ID3D11ShaderResourceView *scene_view() {
+    if (!g_scene.copied || g_scene.failed) return nullptr;
+    EnterCriticalSection(&g_scene.lock);
+    ID3D11ShaderResourceView *view = nullptr;
+    if (g_scene.done9)
+        for (int i = 0; i < 200000 && g_scene.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE; i++) {}
+    if (g_scene.handle && g_scene.handle != g_scene.opened_handle) {
+        release(g_scene.view);
+        release(g_scene.tex11);
+        g_scene.opened_handle = nullptr;
+        if (SUCCEEDED(g_out.dev11->OpenSharedResource(g_scene.handle, __uuidof(ID3D11Texture2D), (void **)&g_scene.tex11)) &&
+            SUCCEEDED(g_out.dev11->CreateShaderResourceView(g_scene.tex11, nullptr, &g_scene.view)))
+            g_scene.opened_handle = g_scene.handle;
+        else
+            log_line("Real HDR: opening the scene texture in Direct3D 11 failed.");
+    }
+    view = g_scene.view;
+    LeaveCriticalSection(&g_scene.lock);
+    return view;
+}
+
 float half_to_float(unsigned short h) {
     unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 31, mant = h & 1023;
     float v = exp == 0 ? std::ldexp((float)mant, -24) : exp == 31 ? 65504.0f : std::ldexp((float)(mant | 1024), (int)exp - 25);
@@ -397,6 +540,35 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
     }
     release(staging);
     release(target);
+    if (g_scene.view && g_out.ratio) {
+        float k[2] = {}, sc[4] = {};
+        D3D11_TEXTURE2D_DESC kd = sd;
+        kd.Format = DXGI_FORMAT_R32G32_FLOAT;
+        UINT last = g_out.ratio_mips - 1;
+        if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
+            g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_out.ratio, last, nullptr);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+                std::memcpy(k, m.pData, sizeof k);
+                g_out.ctx->Unmap(staging, 0);
+            }
+            release(staging);
+        }
+        kd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (SUCCEEDED(g_out.dev11->CreateTexture2D(&kd, nullptr, &staging))) {
+            D3D11_BOX sbox = {g_scene.width / 2, g_scene.height / 2, 0, g_scene.width / 2 + 1, g_scene.height / 2 + 1, 1};
+            g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_scene.tex11, 0, &sbox);
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+                const unsigned short *h = (const unsigned short *)m.pData;
+                for (int i = 0; i < 4; i++) sc[i] = half_to_float(h[i]);
+                g_out.ctx->Unmap(staging, 0);
+            }
+            release(staging);
+        }
+        log_line("Frame %d: real HDR: exposure %.4f (midtone share %.3f), scene centre %.3f %.3f %.3f.", frame,
+                 k[1] > 0 ? k[0] / k[1] : 0.0f, k[1], sc[0], sc[1], sc[2]);
+    }
     log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
 }
@@ -404,6 +576,8 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
 namespace probe {
 extern DWORD log_from;
 }
+
+
 namespace test {
 void after_frame();
 void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
@@ -452,28 +626,44 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     target->Release();
     if (FAILED(hr)) return fail("creating the render target view", hr), false;
 
+    ID3D11ShaderResourceView *scene = g_out.ratio_view ? scene_view() : nullptr;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (SUCCEEDED(g_out.ctx->Map(g_out.tone, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         float *tone = (float *)mapped.pData;
         tone[0] = g_settings.paper_white_nits / 80.0f;
         tone[1] = g_settings.peak_nits / 80.0f;
         tone[2] = g_settings.highlight_power;
-        tone[3] = 0.0f;
+        tone[3] = scene ? 1.0f : 0.0f;
+        tone[4] = (float)(g_out.ratio_mips ? g_out.ratio_mips - 1 : 0);
+        tone[5] = tone[6] = tone[7] = 0.0f;
         g_out.ctx->Unmap(g_out.tone, 0);
+    }
+    g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_out.ctx->IASetInputLayout(nullptr);
+    g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
+    g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
+    g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
+    if (scene) {
+        /* The exposure: the average midtone ratio of the finished picture to the scene, down to one pixel. */
+        D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
+        ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
+        g_out.ctx->OMSetRenderTargets(1, &g_out.ratio_rtv, nullptr);
+        g_out.ctx->RSSetViewports(1, &rvp);
+        g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
+        g_out.ctx->PSSetShaderResources(0, 2, inputs);
+        g_out.ctx->Draw(3, 0);
+        g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        g_out.ctx->GenerateMips(g_out.ratio_view);
     }
     D3D11_VIEWPORT vp = {0, 0, (float)td.Width, (float)td.Height, 0, 1};
     g_out.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g_out.ctx->RSSetViewports(1, &vp);
-    g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    g_out.ctx->IASetInputLayout(nullptr);
-    g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    g_out.ctx->PSSetShaderResources(0, 1, &s.shared_view);
-    g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
-    g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
+    ID3D11ShaderResourceView *inputs[3] = {s.shared_view, scene, scene ? g_out.ratio_view : nullptr};
+    g_out.ctx->PSSetShaderResources(0, 3, inputs);
     g_out.ctx->Draw(3, 0);
-    ID3D11ShaderResourceView *none = nullptr;
-    g_out.ctx->PSSetShaderResources(0, 1, &none);
+    ID3D11ShaderResourceView *none[3] = {};
+    g_out.ctx->PSSetShaderResources(0, 3, none);
     rtv->Release();
     if (reporting) report(frame, s, back, override);
     if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
@@ -500,8 +690,8 @@ int menu_frames = 0;
 DWORD started_at = 0;
 bool exiting = false;
 
-/* Write the HDR output, mapped back to SDR (paper white = 255) and shrunk to a quarter, as a 24-bit BMP. */
-void save_picture(const char *path) {
+/* Write the HDR output, shrunk to a quarter, as a 24-bit BMP, with white_nits as 255. */
+void save_picture(const char *path, float white_nits) {
     ID3D11Texture2D *target = nullptr, *staging = nullptr;
     HRESULT hr = g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target);
     if (FAILED(hr)) return log_line("Test: GetBuffer for the picture failed (0x%08lX).", (unsigned long)hr);
@@ -533,7 +723,7 @@ void save_picture(const char *path) {
                 *(WORD *)(header + 28) = 24;
                 std::fwrite(header, 1, 54, f);
                 unsigned char *line = (unsigned char *)std::calloc(row, 1);
-                const float paper = g_settings.paper_white_nits / 80.0f;
+                const float paper = white_nits / 80.0f;
                 for (int y = h - 1; y >= 0; y--) {
                     const unsigned short *src = (const unsigned short *)((const char *)m.pData + (size_t)(y * step) * m.RowPitch);
                     for (int x = 0; x < w; x++)
@@ -621,7 +811,9 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
     while (n > 0 && path[n - 1] != '\\') n--;
     path[n] = 0;
     std::strncat(path, "AppRecipes.HdrOutput.test.bmp", MAX_PATH - n - 1);
-    save_picture(path);
+    save_picture(path, g_settings.paper_white_nits);
+    std::strcpy(path + n, "AppRecipes.HdrOutput.test-peak.bmp");
+    save_picture(path, g_settings.peak_nits);
     log_line("Test: wrote the report and the picture; closing the game.");
     TerminateProcess(GetCurrentProcess(), 0);
 }
@@ -706,6 +898,7 @@ HRESULT STDMETHODCALLTYPE present_code_hook(IDirect3DDevice9 *dev, const RECT *s
 template <int N>
 HRESULT STDMETHODCALLTYPE reset_code_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
     if (Source *s = source_for(dev, false)) release_size_dependent(*s);
+    if (dev == g_scene.dev9) release_scene9();
     return ((ResetFn)g_reset_code.trampoline[N])(dev, params);
 }
 
@@ -787,12 +980,16 @@ DWORD log_from = 0;
 char seen[64][48];
 int seen_count = 0;
 
-extern "C" void __cdecl composite_begin(unsigned char *) { composite_calls_left = 16; }
+extern "C" void __cdecl composite_begin(unsigned char *) {
+    composite_calls_left = 16;
+    copy_scene();
+}
 
 typedef void(__fastcall *SetTextureFn)(void *, void *, const char *, IDirect3DBaseTexture9 *);
 SetTextureFn set_texture_original;
 
 void __fastcall set_texture_hook(void *effect, void *edx, const char *name, IDirect3DBaseTexture9 *tex) {
+    if (name && name[0] == 'H' && std::strcmp(name, "HdrSceneTex") == 0) g_scene.proper = tex;
     bool in_composite = composite_calls_left > 0;
     if (in_composite) composite_calls_left--;
     if (log_from && GetTickCount() > log_from && name && seen_count < 64) {
@@ -865,10 +1062,14 @@ void hook_device(IDirect3DDevice9 *dev) {
     static void *const reset_hooks[2] = {(void *)reset_code_hook<0>, (void *)reset_code_hook<1>};
     hook_in_code(g_present_code, vt[VT_PRESENT], present_hooks, "Present");
     hook_in_code(g_reset_code, vt[VT_RESET], reset_hooks, "Reset");
-    if (g_settings.test_start_new_game) {
+    {
         IDirect3DDevice9Ex *probe_ex = nullptr;
-        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&probe_ex))) probe_ex->Release();
-        else probe::install(dev);
+        if (SUCCEEDED(dev->QueryInterface(__uuidof(IDirect3DDevice9Ex), (void **)&probe_ex))) {
+            probe_ex->Release();
+        } else if (!g_scene.dev9) {
+            g_scene.dev9 = dev;
+            probe::install(dev);
+        }
     }
     patch(vt, VT_CREATE_ADDITIONAL_SWAPCHAIN, (void *)create_additional_swapchain_hook);
     IDirect3DSwapChain9 *chain = nullptr;
@@ -1039,6 +1240,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
         g_main_thread = GetCurrentThreadId();
+        InitializeCriticalSection(&g_scene.lock);
         if (g_settings.test_start_new_game) CloseHandle(CreateThread(nullptr, 0, test::skip_videos, nullptr, 0, nullptr));
         InitializeCriticalSection(&g_originals_lock);
         if (g_settings.enabled) install();
