@@ -4,9 +4,11 @@
  * in place of its Present, copy the finished frame into a texture shared with Direct3D 11. Direct3D 11 then draws the
  * frame into an HDR swap chain on the game's window: 16-bit float, scRGB (linear, Rec. 709 primaries, 1.0 = 80 nits).
  *
- * The game's device is a plain Direct3D 9 device, which cannot share textures. Proper Shaders turns sharing on for it
- * when its upscaler bridge starts (with [Upscaler] Enabled). Until then we try again every 30 frames and let
- * Direct3D 9 show the frames, and we create the HDR swap chain only once sharing works.
+ * The game's device is a plain Direct3D 9 device, and d3d9.dll lets it create a shared texture only when a field of
+ * the device object holds a set value: in d3d9.dll's CreateTexture, the helper it calls checks
+ * "cmp dword [device + offset], value" before it accepts a shared handle. We read the offset and the value from those
+ * instructions, confirm on a throwaway plain device that setting the field turns sharing on, and set it on the game's
+ * device only around our own CreateTexture, putting the old value back right after.
  *
  * Stage 1, this file: the frame is SDR, so the shader only expands it. Up to the midtones it keeps the picture as it
  * is, at PaperWhiteNits; the highlights rise towards PeakNits. The HUD is part of the frame and rises with it.
@@ -124,6 +126,11 @@ struct Output {
 };
 Output g_out;
 
+void find_share_flag();
+DWORD *share_flag_in(IDirect3DDevice9 *dev);
+bool share_flag_found();
+DWORD share_flag_value();
+
 void release_size_dependent() {
     release(g_out.done9);
     release(g_out.shared_view);
@@ -225,8 +232,19 @@ bool ensure_size(UINT width, UINT height) {
     HRESULT hr = g_out.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
                                            &g_out.shared9, &g_out.shared_handle);
     if (hr == D3DERR_INVALIDCALL) {
+        find_share_flag();
+        DWORD *flag = share_flag_found() ? share_flag_in(g_out.dev9) : nullptr;
+        if (flag) {
+            DWORD before = *flag;
+            *flag = share_flag_value();
+            hr = g_out.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                           &g_out.shared9, &g_out.shared_handle);
+            *flag = before;
+        }
+    }
+    if (hr == D3DERR_INVALIDCALL) {
         /* Texture sharing is not on for this device yet. */
-        if (!g_out.told_waiting) log_line("Waiting for texture sharing on the game's device (Proper Shaders' upscaler bridge turns it on).");
+        if (!g_out.told_waiting) log_line("Texture sharing is off on the game's device; trying again every 30 frames.");
         g_out.told_waiting = true;
         g_out.frames_until_retry = 30;
         return false;
@@ -329,7 +347,7 @@ typedef HRESULT(STDMETHODCALLTYPE *ResetExFn)(IDirect3DDevice9Ex *, D3DPRESENT_P
 typedef HRESULT(STDMETHODCALLTYPE *CreateDeviceFn)(IDirect3D9 *, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS *, IDirect3DDevice9 **);
 typedef HRESULT(STDMETHODCALLTYPE *CreateDeviceExFn)(IDirect3D9Ex *, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS *,
                                                      D3DDISPLAYMODEEX *, IDirect3DDevice9Ex **);
-enum { VT_RESET = 16, VT_PRESENT = 17, VT_PRESENT_EX = 121, VT_RESET_EX = 132, VT_CREATE_DEVICE = 16, VT_CREATE_DEVICE_EX = 20 };
+enum { VT_CREATE_TEXTURE = 23, VT_RESET = 16, VT_PRESENT = 17, VT_PRESENT_EX = 121, VT_RESET_EX = 132, VT_CREATE_DEVICE = 16, VT_CREATE_DEVICE_EX = 20 };
 
 /* Plain and 9Ex objects can have different vtables, so we keep the original function for each vtable and slot, and
  * look it up from the object we are called with. */
@@ -434,6 +452,77 @@ HRESULT WINAPI create9ex_hook(UINT version, IDirect3D9Ex **out) {
     }
     return hr;
 }
+
+/* The field of a device object that lets it share textures: the dword at [device + offset] set to value. */
+struct ShareFlag {
+    bool found = false;
+    DWORD offset = 0, value = 0;
+};
+ShareFlag g_share_flag;
+
+bool can_share(IDirect3DDevice9 *dev) {
+    IDirect3DTexture9 *t = nullptr;
+    HANDLE h = nullptr;
+    HRESULT hr = dev->CreateTexture(16, 16, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &t, &h);
+    release(t);
+    return SUCCEEDED(hr) && h;
+}
+
+/* In CreateTexture, the first relative call goes to the helper, and in the helper "83 BE <offset> <value>" is
+ * "cmp dword [esi + offset], value", with esi the device. */
+bool read_share_flag(IDirect3DDevice9 *dev) {
+    const unsigned char *create = (const unsigned char *)(*(void ***)dev)[VT_CREATE_TEXTURE];
+    const unsigned char *helper = nullptr;
+    for (int i = 0; i < 0x80 && !helper; i++)
+        if (create[i] == 0xe8) helper = create + i + 5 + *(const int *)(create + i + 1);
+    if (!helper) return false;
+    for (int i = 0; i < 0x60; i++) {
+        if (helper[i] != 0x83 || helper[i + 1] != 0xbe) continue;
+        DWORD offset = *(const DWORD *)(helper + i + 2);
+        if (offset < 0x100 || offset > 0x10000) continue;
+        g_share_flag.offset = offset;
+        g_share_flag.value = helper[i + 6];
+        return true;
+    }
+    return false;
+}
+
+DWORD *share_flag_in(IDirect3DDevice9 *dev) { return (DWORD *)((unsigned char *)dev + g_share_flag.offset); }
+
+void find_share_flag() {
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    HWND window = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 16, 16, nullptr, nullptr, nullptr, nullptr);
+    IDirect3D9 *d3d = g_create9 ? g_create9(D3D_SDK_VERSION) : nullptr;
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = window;
+    pp.BackBufferWidth = pp.BackBufferHeight = 16;
+    IDirect3DDevice9 *plain = nullptr;
+    if (d3d)
+        ((CreateDeviceFn)original(d3d, VT_CREATE_DEVICE))(d3d, 0, D3DDEVTYPE_HAL, window,
+                                                          D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED, &pp, &plain);
+    if (plain && !can_share(plain) && read_share_flag(plain)) {
+        DWORD *field = share_flag_in(plain), before = *field;
+        *field = g_share_flag.value;
+        bool on = can_share(plain);
+        *field = before;
+        g_share_flag.found = on && !can_share(plain);
+    }
+    release(plain);
+    release(d3d);
+    if (window) DestroyWindow(window);
+    if (g_share_flag.found)
+        log_line("Texture sharing for plain devices: [device+0x%lX] = %lu, confirmed on a throwaway device.",
+                 (unsigned long)g_share_flag.offset, (unsigned long)g_share_flag.value);
+    else
+        log_line("Could not find how d3d9.dll turns texture sharing on for plain devices.");
+}
+
+bool share_flag_found() { return g_share_flag.found; }
+DWORD share_flag_value() { return g_share_flag.value; }
 
 void *hook_export(HMODULE module, const char *name, void *hook) {
     static const unsigned char kHotPatch[] = {0x8b, 0xff, 0x55, 0x8b, 0xec};
