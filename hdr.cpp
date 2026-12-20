@@ -54,6 +54,7 @@ struct Settings {
     int mode = 1; // MODE_SCENE, MODE_STRETCH or MODE_OFF
     int toggle_key = VK_F9;
     bool scene_copy_at_present = false; // copy the scene when the frame is shown, not at the start of Composite
+    int scene_delay_frames = 1;         // how many frames the picture shown is behind the scene (0 to 2)
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     bool debug_fake_scene = false;
@@ -77,6 +78,7 @@ void read_settings() {
     g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
     g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
     g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
+    g_settings.scene_delay_frames = std::clamp((int)GetPrivateProfileIntA("HDR", "SceneDelayFrames", 1, ini), 0, 2);
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
@@ -432,6 +434,12 @@ struct Scene {
     volatile bool copied = false, failed = false;
     ID3D11Texture2D *tex11 = nullptr;
     ID3D11ShaderResourceView *view = nullptr;
+    /* Older scenes, for a picture that comes late: with Proper Shaders' upscaler on, the picture shown is a frame or
+     * more behind the scene. Each new scene is copied into the next slot; we read the one SceneDelayFrames back. */
+    ID3D11Texture2D *ring[3] = {};
+    ID3D11ShaderResourceView *ring_view[3] = {};
+    volatile LONG copies = 0;
+    LONG ringed = 0;
     CRITICAL_SECTION lock;
 };
 Scene g_scene;
@@ -484,6 +492,7 @@ void copy_scene() {
             if (SUCCEEDED(g_scene.dev9->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE))) {
                 if (g_scene.done9) g_scene.done9->Issue(D3DISSUE_END);
                 g_scene.copied = true;
+                InterlockedIncrement(&g_scene.copies);
             }
             src->Release();
         }
@@ -510,6 +519,35 @@ ID3D11ShaderResourceView *scene_view() {
             log_line("Real HDR: opening the scene texture in Direct3D 11 failed.");
     }
     view = g_scene.view;
+    const int delay = g_settings.scene_delay_frames;
+    if (view && delay > 0) {
+        const int slots = delay + 1;
+        D3D11_TEXTURE2D_DESC d;
+        g_scene.tex11->GetDesc(&d);
+        D3D11_TEXTURE2D_DESC rd = {};
+        if (g_scene.ring[0]) g_scene.ring[0]->GetDesc(&rd);
+        if (!g_scene.ring[0] || rd.Width != d.Width || rd.Height != d.Height) {
+            for (int i = 0; i < 3; i++) {
+                release(g_scene.ring_view[i]);
+                release(g_scene.ring[i]);
+            }
+            d.MiscFlags = 0;
+            d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            for (int i = 0; i < slots; i++)
+                if (FAILED(g_out.dev11->CreateTexture2D(&d, nullptr, &g_scene.ring[i])) ||
+                    FAILED(g_out.dev11->CreateShaderResourceView(g_scene.ring[i], nullptr, &g_scene.ring_view[i])))
+                    break;
+        }
+        LONG copies = g_scene.copies;
+        if (g_scene.ring_view[slots - 1]) {
+            if (copies != g_scene.ringed) {
+                g_scene.ringed = copies;
+                g_out.ctx->CopyResource(g_scene.ring[copies % slots], g_scene.tex11);
+            }
+            /* The slot written delay copies ago. */
+            view = g_scene.ring_view[(copies - delay + slots * 4) % slots];
+        }
+    }
     LeaveCriticalSection(&g_scene.lock);
     return view;
 }
