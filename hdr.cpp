@@ -29,6 +29,7 @@
 namespace {
 
 char g_dir[MAX_PATH];
+DWORD g_main_thread;
 char g_log[MAX_PATH];
 
 void log_line(const char *format, ...) {
@@ -47,6 +48,8 @@ void log_line(const char *format, ...) {
 
 struct Settings {
     bool enabled = true;
+    bool test_start_new_game = false;
+    int test_exit_after_seconds = 0;
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
     float highlight_power = 4.0f;
@@ -67,6 +70,8 @@ void read_settings() {
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
     if (g_settings.peak_nits < g_settings.paper_white_nits) g_settings.peak_nits = g_settings.paper_white_nits;
+    g_settings.test_start_new_game = GetPrivateProfileIntA("Test", "StartNewGame", 0, ini) != 0;
+    g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
 }
 
 const char kShader[] = R"(
@@ -102,9 +107,10 @@ template <class T> void release(T *&p) {
     p = nullptr;
 }
 
-/* Everything we create, for one device. */
-struct Output {
-    bool failed = false;
+/* A Direct3D 9 device that presents to the game window, with the texture it shares with Direct3D 11. In the menu
+ * the game's own device presents; in the game Proper Shaders' upscaler bridge presents the upscaled frame from one of
+ * its Direct3D 9Ex devices. */
+struct Source {
     IDirect3DDevice9 *dev9 = nullptr;
     IDirect3DTexture9 *shared9 = nullptr;
     IDirect3DSurface9 *shared9_surface = nullptr;
@@ -113,12 +119,19 @@ struct Output {
     UINT width = 0, height = 0;
     int frames_until_retry = 0;
     bool told_waiting = false;
+    ID3D11Texture2D *shared11 = nullptr;
+    ID3D11ShaderResourceView *shared_view = nullptr;
+};
+
+/* Everything we create: the Direct3D 11 side, the HDR swap chain, and one Source per presenting device. */
+struct Output {
+    bool failed = false;
     HWND window = nullptr;
+    Source sources[4];
+    Source *shown = nullptr;
     ID3D11Device *dev11 = nullptr;
     ID3D11DeviceContext *ctx = nullptr;
     IDXGISwapChain1 *chain = nullptr;
-    ID3D11Texture2D *shared11 = nullptr;
-    ID3D11ShaderResourceView *shared_view = nullptr;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
     ID3D11SamplerState *sampler = nullptr;
@@ -131,14 +144,45 @@ DWORD *share_flag_in(IDirect3DDevice9 *dev);
 bool share_flag_found();
 DWORD share_flag_value();
 
-void release_size_dependent() {
-    release(g_out.done9);
-    release(g_out.shared_view);
-    release(g_out.shared11);
-    release(g_out.shared9_surface);
-    release(g_out.shared9);
-    g_out.shared_handle = nullptr;
-    g_out.width = g_out.height = 0;
+void release_size_dependent(Source &s) {
+    release(s.done9);
+    release(s.shared_view);
+    release(s.shared11);
+    release(s.shared9_surface);
+    release(s.shared9);
+    s.shared_handle = nullptr;
+    s.width = s.height = 0;
+}
+
+Source *source_for(IDirect3DDevice9 *dev, bool create) {
+    for (Source &s : g_out.sources)
+        if (s.dev9 == dev) return &s;
+    if (!create) return nullptr;
+    for (Source &s : g_out.sources)
+        if (!s.dev9) {
+            s.dev9 = dev;
+            dev->AddRef();
+            return &s;
+        }
+    return nullptr;
+}
+
+/* The window a device presents to: the one named in Present, else its swap chain's device window. */
+HWND present_window(IDirect3DDevice9 *dev, HWND override) {
+    if (override) return override;
+    HWND window = nullptr;
+    IDirect3DSwapChain9 *chain9 = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &chain9))) {
+        D3DPRESENT_PARAMETERS pp;
+        if (SUCCEEDED(chain9->GetPresentParameters(&pp))) window = pp.hDeviceWindow;
+        chain9->Release();
+    }
+    if (!window) {
+        D3DDEVICE_CREATION_PARAMETERS created = {};
+        dev->GetCreationParameters(&created);
+        window = created.hFocusWindow;
+    }
+    return window;
 }
 
 void fail(const char *what, HRESULT hr) {
@@ -224,42 +268,42 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     return true;
 }
 
-bool ensure_size(UINT width, UINT height) {
-    if (g_out.shared9 && g_out.width == width && g_out.height == height) return true;
-    if (g_out.frames_until_retry > 0) return g_out.frames_until_retry--, false;
-    release_size_dependent();
-    HRESULT hr = g_out.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                           &g_out.shared9, &g_out.shared_handle);
+bool ensure_size(Source &s, UINT width, UINT height) {
+    if (s.shared9 && s.width == width && s.height == height) return true;
+    if (s.frames_until_retry > 0) return s.frames_until_retry--, false;
+    release_size_dependent(s);
+    HRESULT hr = s.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                           &s.shared9, &s.shared_handle);
     if (hr == D3DERR_INVALIDCALL) {
         find_share_flag();
-        DWORD *flag = share_flag_found() ? share_flag_in(g_out.dev9) : nullptr;
+        DWORD *flag = share_flag_found() ? share_flag_in(s.dev9) : nullptr;
         if (flag) {
             DWORD before = *flag;
             *flag = share_flag_value();
-            hr = g_out.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                           &g_out.shared9, &g_out.shared_handle);
+            hr = s.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                           &s.shared9, &s.shared_handle);
             *flag = before;
         }
     }
     if (hr == D3DERR_INVALIDCALL) {
         /* Texture sharing is not on for this device yet. */
-        if (!g_out.told_waiting) log_line("Texture sharing is off on the game's device; trying again every 30 frames.");
-        g_out.told_waiting = true;
-        g_out.frames_until_retry = 30;
+        if (!s.told_waiting) log_line("Texture sharing is off on the game's device; trying again every 30 frames.");
+        s.told_waiting = true;
+        s.frames_until_retry = 30;
         return false;
     }
     if (FAILED(hr)) return fail("creating the shared Direct3D 9 texture", hr), false;
-    if (g_out.told_waiting) log_line("Texture sharing is on.");
-    g_out.told_waiting = false;
-    g_out.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &g_out.done9);
-    if (!g_out.dev11 && !create_d3d11(g_out.dev9)) return false;
-    g_out.shared9->GetSurfaceLevel(0, &g_out.shared9_surface);
-    hr = g_out.dev11->OpenSharedResource(g_out.shared_handle, __uuidof(ID3D11Texture2D), (void **)&g_out.shared11);
+    if (s.told_waiting) log_line("Texture sharing is on.");
+    s.told_waiting = false;
+    s.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &s.done9);
+    if (!g_out.dev11 && !create_d3d11(s.dev9)) return false;
+    s.shared9->GetSurfaceLevel(0, &s.shared9_surface);
+    hr = g_out.dev11->OpenSharedResource(s.shared_handle, __uuidof(ID3D11Texture2D), (void **)&s.shared11);
     if (FAILED(hr)) return fail("opening the shared texture in Direct3D 11", hr), false;
-    hr = g_out.dev11->CreateShaderResourceView(g_out.shared11, nullptr, &g_out.shared_view);
+    hr = g_out.dev11->CreateShaderResourceView(s.shared11, nullptr, &s.shared_view);
     if (FAILED(hr)) return fail("creating the shader resource view", hr), false;
-    g_out.width = width;
-    g_out.height = height;
+    s.width = width;
+    s.height = height;
 
     RECT client;
     GetClientRect(g_out.window, &client);
@@ -282,7 +326,8 @@ float half_to_float(unsigned short h) {
 
 /* For the first frames we show, the log gets the windows and the centre pixel at each step, to find where a
  * picture goes missing. */
-void report(int frame, IDirect3DDevice9 *dev9, IDirect3DSurface9 *back, HWND override) {
+void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
+    IDirect3DDevice9 *dev9 = src.dev9;
     D3DDEVICE_CREATION_PARAMETERS created = {};
     dev9->GetCreationParameters(&created);
     HWND device_window = nullptr;
@@ -294,7 +339,7 @@ void report(int frame, IDirect3DDevice9 *dev9, IDirect3DSurface9 *back, HWND ove
     }
     RECT r = {};
     GetClientRect(g_out.window, &r);
-    log_line("Frame %d: focus window %p, device window %p, Present window %p; we show in %p (%ldx%ld, %s).", frame,
+    log_line("Frame %d from device %p: focus window %p, device window %p, Present window %p; we show in %p (%ldx%ld, %s).", frame, (void *)dev9,
              (void *)created.hFocusWindow, (void *)device_window, (void *)override, (void *)g_out.window, r.right,
              r.bottom, IsWindowVisible(g_out.window) ? "visible" : "hidden");
 
@@ -327,7 +372,7 @@ void report(int frame, IDirect3DDevice9 *dev9, IDirect3DSurface9 *back, HWND ove
     ID3D11Texture2D *staging = nullptr;
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     if (SUCCEEDED(g_out.dev11->CreateTexture2D(&sd, nullptr, &staging))) {
-        g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, g_out.shared11, 0, &box);
+        g_out.ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, src.shared11, 0, &box);
         D3D11_MAPPED_SUBRESOURCE m;
         if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
             pixel11 = *(unsigned long *)m.pData;
@@ -356,46 +401,40 @@ void report(int frame, IDirect3DDevice9 *dev9, IDirect3DSurface9 *back, HWND ove
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
 }
 
+namespace test {
+void after_frame(Source &s, IDirect3DSurface9 *back, HWND override);
+}
+
 bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_out.failed || !g_settings.enabled) return false;
-    /* Only the device that shows the game: the first one that presents to a visible window. Proper Shaders' helper
-     * devices pass straight through. */
-    if (g_out.dev9 && dev9 != g_out.dev9) return false;
-    if (!g_out.dev9) {
-        D3DDEVICE_CREATION_PARAMETERS created = {};
-        dev9->GetCreationParameters(&created);
-        if (!created.hFocusWindow || !IsWindowVisible(created.hFocusWindow)) return false;
-        g_out.dev9 = dev9;
-        dev9->AddRef();
-    }
+    HWND window = present_window(dev9, override);
     if (!g_out.window) {
-        /* The window the frame is shown in: the one named in Present, else the swap chain's device window, else the
-         * device's focus window. */
-        HWND device_window = nullptr;
-        IDirect3DSwapChain9 *chain9 = nullptr;
-        if (SUCCEEDED(dev9->GetSwapChain(0, &chain9))) {
-            D3DPRESENT_PARAMETERS pp;
-            if (SUCCEEDED(chain9->GetPresentParameters(&pp))) device_window = pp.hDeviceWindow;
-            chain9->Release();
-        }
-        D3DDEVICE_CREATION_PARAMETERS created = {};
-        dev9->GetCreationParameters(&created);
-        g_out.window = override ? override : device_window ? device_window : created.hFocusWindow;
+        /* The game window: the first visible window a device presents to. */
+        if (!window || !IsWindowVisible(window)) return false;
+        g_out.window = window;
     }
+    if (window != g_out.window) return false;
+    Source *src = source_for(dev9, true);
+    if (!src) return false;
+    if (src != g_out.shown) {
+        log_line("Showing frames from device %p.", (void *)dev9);
+        g_out.shown = src;
+    }
+    Source &s = *src;
     IDirect3DSurface9 *back = nullptr;
     HRESULT hr = dev9->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &back);
     if (FAILED(hr)) return fail("GetBackBuffer", hr), false;
     D3DSURFACE_DESC bd;
     back->GetDesc(&bd);
-    if (!ensure_size(bd.Width, bd.Height)) return back->Release(), false;
-    hr = dev9->StretchRect(back, nullptr, g_out.shared9_surface, nullptr, D3DTEXF_NONE);
+    if (!ensure_size(s, bd.Width, bd.Height)) return back->Release(), false;
+    hr = dev9->StretchRect(back, nullptr, s.shared9_surface, nullptr, D3DTEXF_NONE);
     static int frame = 0;
     frame++;
     bool reporting = frame == 1 || frame == 60 || frame % 1200 == 0;
     if (FAILED(hr)) return back->Release(), fail("StretchRect into the shared texture", hr), false;
-    if (g_out.done9) {
-        g_out.done9->Issue(D3DISSUE_END);
-        while (g_out.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
+    if (s.done9) {
+        s.done9->Issue(D3DISSUE_END);
+        while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
 
     ID3D11Texture2D *target = nullptr;
@@ -424,19 +463,118 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     g_out.ctx->IASetInputLayout(nullptr);
     g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
     g_out.ctx->PSSetShader(g_out.ps, nullptr, 0);
-    g_out.ctx->PSSetShaderResources(0, 1, &g_out.shared_view);
+    g_out.ctx->PSSetShaderResources(0, 1, &s.shared_view);
     g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
     g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
     g_out.ctx->Draw(3, 0);
     ID3D11ShaderResourceView *none = nullptr;
     g_out.ctx->PSSetShaderResources(0, 1, &none);
     rtv->Release();
-    if (reporting) report(frame, dev9, back, override);
-    back->Release();
+    if (reporting) report(frame, s, back, override);
     hr = g_out.chain->Present(0, 0);
-    if (FAILED(hr)) return fail("Present of the swap chain", hr), false;
+    if (FAILED(hr)) return back->Release(), fail("Present of the swap chain", hr), false;
+    if (g_settings.test_start_new_game || g_settings.test_exit_after_seconds > 0) test::after_frame(s, back, override);
+    back->Release();
     return true;
 }
+
+/* Test mode, for automated runs: start a new game from the main menu, and close the game a set time later, after
+ * writing the report and a picture of the HDR output. Addresses are GTA San Andreas 1.0 US. */
+namespace test {
+const uintptr_t kMenuManager = 0xBA6748;           // FrontEndMenuManager
+const uintptr_t kMenuActive = kMenuManager + 0x5C; // CMenuManager::m_bMenuActive
+const uintptr_t kMissionPackGame = 0xB72910;       // CGame::bMissionPackGame
+const uintptr_t kDoSettingsBeforeStartingAGame = 0x573330;
+const unsigned char kDoSettingsStart[] = {0x56, 0x8b, 0xf1, 0x57, 0x33, 0xc0, 0xb9, 0x0e, 0x00, 0x00, 0x00, 0xbf, 0x58, 0x8e, 0xb7, 0x00};
+
+int menu_frames = 0;
+DWORD started_at = 0;
+bool exiting = false;
+
+/* Write the HDR output, mapped back to SDR (paper white = 255) and shrunk to a quarter, as a 24-bit BMP. */
+void save_picture(const char *path) {
+    ID3D11Texture2D *target = nullptr, *staging = nullptr;
+    if (FAILED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) return;
+    D3D11_TEXTURE2D_DESC td;
+    target->GetDesc(&td);
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    td.MiscFlags = 0;
+    if (SUCCEEDED(g_out.dev11->CreateTexture2D(&td, nullptr, &staging))) {
+        g_out.ctx->CopyResource(staging, target);
+        D3D11_MAPPED_SUBRESOURCE m;
+        if (SUCCEEDED(g_out.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) {
+            const int step = 4, w = (int)td.Width / step, h = (int)td.Height / step, row = (w * 3 + 3) & ~3;
+            FILE *f = std::fopen(path, "wb");
+            if (f) {
+                unsigned char header[54] = {'B', 'M'};
+                *(DWORD *)(header + 2) = 54 + row * h;
+                *(DWORD *)(header + 10) = 54;
+                *(DWORD *)(header + 14) = 40;
+                *(LONG *)(header + 18) = w;
+                *(LONG *)(header + 22) = h;
+                *(WORD *)(header + 26) = 1;
+                *(WORD *)(header + 28) = 24;
+                std::fwrite(header, 1, 54, f);
+                unsigned char *line = (unsigned char *)std::calloc(row, 1);
+                const float paper = g_settings.paper_white_nits / 80.0f;
+                for (int y = h - 1; y >= 0; y--) {
+                    const unsigned short *src = (const unsigned short *)((const char *)m.pData + (size_t)(y * step) * m.RowPitch);
+                    for (int x = 0; x < w; x++)
+                        for (int c = 0; c < 3; c++) {
+                            float v = half_to_float(src[(x * step) * 4 + c]) / paper;
+                            v = v <= 0 ? 0 : v >= 1 ? 1 : v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
+                            line[x * 3 + (2 - c)] = (unsigned char)(v * 255 + 0.5f);
+                        }
+                    std::fwrite(line, 1, row, f);
+                }
+                std::free(line);
+                std::fclose(f);
+            }
+            g_out.ctx->Unmap(staging, 0);
+        }
+    }
+    release(staging);
+    release(target);
+}
+
+/* Called after each frame we show, on the thread that presents. */
+void after_frame(Source &s, IDirect3DSurface9 *back, HWND override) {
+    if (exiting) return;
+    if (g_settings.test_start_new_game && !started_at) {
+        if (!*(volatile bool *)kMenuActive) {
+            menu_frames = 0;
+            return;
+        }
+        if (++menu_frames < 180) return;
+        if (GetCurrentThreadId() != g_main_thread) {
+            log_line("Test: frames are presented on another thread; not starting a game.");
+            started_at = GetTickCount();
+            return;
+        }
+        if (std::memcmp((const void *)kDoSettingsBeforeStartingAGame, kDoSettingsStart, sizeof kDoSettingsStart) != 0) {
+            log_line("Test: DoSettingsBeforeStartingAGame is not where we expect it; not starting a game.");
+            started_at = GetTickCount();
+            return;
+        }
+        log_line("Test: starting a new game from the main menu.");
+        *(volatile unsigned char *)kMissionPackGame = 0;
+        ((void(__thiscall *)(void *))kDoSettingsBeforeStartingAGame)((void *)kMenuManager);
+        started_at = GetTickCount();
+        return;
+    }
+    if (!started_at) started_at = GetTickCount();
+    if (g_settings.test_exit_after_seconds <= 0 || GetTickCount() - started_at < (DWORD)g_settings.test_exit_after_seconds * 1000) return;
+    exiting = true;
+    report(-1, s, back, override);
+    char path[MAX_PATH];
+    std::snprintf(path, sizeof path, "%sAppRecipes.HdrOutput.test.bmp", g_dir);
+    save_picture(path);
+    log_line("Test: saved the HDR output as AppRecipes.HdrOutput.test.bmp; closing the game.");
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+} // namespace test
 
 /* Vtable hooks on the real Direct3D 9 objects, below Proper Shaders. */
 typedef HRESULT(STDMETHODCALLTYPE *PresentFn)(IDirect3DDevice9 *, const RECT *, const RECT *, HWND, const RGNDATA *);
@@ -504,7 +642,7 @@ HRESULT STDMETHODCALLTYPE swapchain_present_hook(IDirect3DSwapChain9 *chain, con
         D3DPRESENT_PARAMETERS pp = {};
         chain->GetPresentParameters(&pp);
         log_line("Swap chain Present call %d: swap chain %p of device %p (we show device %p), %ux%u, window %p, Present window %p.",
-                 calls, (void *)chain, (void *)dev, (void *)g_out.dev9, pp.BackBufferWidth, pp.BackBufferHeight,
+                 calls, (void *)chain, (void *)dev, (void *)(g_out.shown ? g_out.shown->dev9 : nullptr), pp.BackBufferWidth, pp.BackBufferHeight,
                  (void *)pp.hDeviceWindow, (void *)window);
         release(dev);
     }
@@ -525,12 +663,12 @@ HRESULT STDMETHODCALLTYPE create_additional_swapchain_hook(IDirect3DDevice9 *dev
 }
 
 HRESULT STDMETHODCALLTYPE reset_hook(IDirect3DDevice9 *dev, D3DPRESENT_PARAMETERS *params) {
-    if (dev == g_out.dev9) release_size_dependent();
+    if (Source *s = source_for(dev, false)) release_size_dependent(*s);
     return ((ResetFn)original(dev, VT_RESET))(dev, params);
 }
 
 HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode) {
-    if (dev == g_out.dev9) release_size_dependent();
+    if (Source *s = source_for(dev, false)) release_size_dependent(*s);
     return ((ResetExFn)original(dev, VT_RESET_EX))(dev, params, mode);
 }
 
@@ -706,6 +844,7 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         g_dir[n] = 0;
         std::snprintf(g_log, sizeof g_log, "%sAppRecipes.HdrOutput.log", g_dir);
         read_settings();
+        g_main_thread = GetCurrentThreadId();
         InitializeCriticalSection(&g_originals_lock);
         if (g_settings.enabled) install();
         else log_line("HDR output off (Enabled = 0).");
