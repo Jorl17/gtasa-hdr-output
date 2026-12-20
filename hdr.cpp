@@ -46,9 +46,11 @@ void log_line(const char *format, ...) {
     std::fclose(f);
 }
 
+enum { MODE_STRETCH = 0, MODE_SCENE = 1, MODE_OFF = 3 }; // 2 is the shader's diagnostics
+
 struct Settings {
     bool enabled = true;
-    int mode = 1; // 1: highlights from Proper Shaders' scene; 0: expand the SDR picture
+    int mode = 1; // MODE_SCENE, MODE_STRETCH or MODE_OFF
     int toggle_key = VK_F9;
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
@@ -123,6 +125,7 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float gain;
     float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
     float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
+    if (use_scene > 2.5) return float4(c * paper, 1.0);                     // off: the SDR picture unchanged
     if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
     if (use_scene > 0.5 && has_scene > 0.5 && a.z > 1e-6) {
         // Real HDR: Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones
@@ -138,7 +141,9 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0));
         float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
-        gain = lerp(1.0, clamp(wanted / max(ys, 1e-4), 1.0, top), w);
+        // A soft shoulder: the extra brightness approaches the peak gradually instead of being cut off at it.
+        float extra = max(wanted / max(ys, 1e-4) - 1.0, 0.0), room = top - 1.0;
+        gain = lerp(1.0, 1.0 + room * extra / (extra + room), w);
     } else {
         // Stage 1: expand the SDR picture.
         gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
@@ -174,7 +179,6 @@ struct Source {
 /* Everything we create: the Direct3D 11 side, the HDR swap chain, and one Source per presenting device. */
 struct Output {
     bool failed = false;
-    bool off = false; // switched off with the toggle key: no swap chain, nothing copied, Direct3D 9 shows the frames
     HWND window = nullptr;
     Source sources[4];
     Source *shown = nullptr;
@@ -443,7 +447,7 @@ void release_scene9() {
 
 /* On the thread that runs the Composite pass. */
 void copy_scene() {
-    if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled || g_out.off || g_settings.mode != 1) return;
+    if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled || g_settings.mode != MODE_SCENE) return;
     EnterCriticalSection(&g_scene.lock);
     IDirect3DTexture9 *proper = nullptr;
     if (SUCCEEDED(g_scene.proper->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&proper))) {
@@ -661,7 +665,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
     g_out.ctx->VSSetShader(g_out.vs, nullptr, 0);
     g_out.ctx->PSSetSamplers(0, 1, &g_out.sampler);
     g_out.ctx->PSSetConstantBuffers(0, 1, &g_out.tone);
-    if (scene && measure) {
+    if (scene && measure && mode == 1) {
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
         ID3D11ShaderResourceView *inputs[2] = {s.shared_view, scene};
@@ -695,8 +699,10 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
 }
 extern DWORD g_last_frame_tick;
 
-/* The toggle key cycles: highlights from the scene, stretched picture, off. Off releases the swap chain, so the game
- * shows its frames through Direct3D 9 as without this add-on. The game's help box says what is on. */
+/* The toggle key cycles: highlights from the scene, stretched picture, off. Off shows the finished SDR picture
+ * unchanged at paper white, with no scene copy and no measuring pass. (Handing the window back to Direct3D 9 left the
+ * picture frozen: once a flip swap chain was on the window, Direct3D 9's frames no longer reached the screen.) The
+ * game's help box says what is on. */
 void tell(const char *text) {
     static const unsigned char kSetHelpMessageStart[] = {0xa0, 0xc0, 0xae, 0xba, 0x00, 0x84, 0xc0};
     static char message[96];
@@ -711,21 +717,15 @@ void tell(const char *text) {
 }
 
 void toggle() {
-    if (g_out.off) {
-        g_out.off = false;
-        g_settings.mode = 1;
+    if (g_settings.mode == MODE_OFF) {
+        g_settings.mode = MODE_SCENE;
         tell("HDR: real, from the scene");
-    } else if (g_settings.mode == 1) {
-        g_settings.mode = 0;
+    } else if (g_settings.mode == MODE_SCENE) {
+        g_settings.mode = MODE_STRETCH;
         tell("HDR: stretched");
     } else {
-        g_out.off = true;
-        if (g_out.ctx) {
-            g_out.ctx->ClearState();
-            g_out.ctx->Flush();
-        }
-        release(g_out.chain);
-        tell("HDR: off");
+        g_settings.mode = MODE_OFF;
+        tell("HDR: off, the picture as without HDR");
     }
 }
 
@@ -742,8 +742,6 @@ void check_toggle_key() {
 bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (g_out.failed || !g_settings.enabled) return false;
     check_toggle_key();
-    if (g_out.off) return false;
-    if (g_out.dev11 && !g_out.chain && !create_swapchain()) return false;
     HWND window = present_window(dev9, override);
     if (!g_out.window) {
         /* The game window: the first visible window a device presents to. */
@@ -774,7 +772,7 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
         while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
     }
 
-    ID3D11ShaderResourceView *scene = g_out.ratio_view ? scene_view() : nullptr;
+    ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view() : nullptr;
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
     if (!draw_output(s, scene, g_settings.mode)) return back->Release(), false;
     if (reporting) report(frame, s, back, override);
