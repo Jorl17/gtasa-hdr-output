@@ -67,8 +67,11 @@ struct Settings {
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
     float highlight_power = 4.0f;
+    float saturation = 0.0f; // 0 to 1: colours pushed away from grey, into the wider range of HDR
+    int saturation_key = VK_F7;
 };
 Settings g_settings;
+char g_ini[MAX_PATH];
 
 float ini_float(const char *ini, const char *key, float fallback) {
     char text[64];
@@ -77,8 +80,8 @@ float ini_float(const char *ini, const char *key, float fallback) {
 }
 
 void read_settings() {
-    char ini[MAX_PATH];
-    std::snprintf(ini, sizeof ini, "%sAppRecipes.HdrOutput.ini", g_dir);
+    const char *ini = g_ini;
+    std::snprintf(g_ini, sizeof g_ini, "%sAppRecipes.HdrOutput.ini", g_dir);
     g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
     g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
     g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
@@ -90,6 +93,8 @@ void read_settings() {
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
+    g_settings.saturation = std::clamp(ini_float(ini, "Saturation", g_settings.saturation), 0.0f, 1.0f);
+    g_settings.saturation_key = (int)GetPrivateProfileIntA("HDR", "SaturationKey", VK_F7, ini);
     if (g_settings.peak_nits < g_settings.paper_white_nits) g_settings.peak_nits = g_settings.paper_white_nits;
     g_settings.test_start_new_game = GetPrivateProfileIntA("Test", "StartNewGame", 0, ini) != 0;
     g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
@@ -105,7 +110,7 @@ Texture2D<float4> ratio_mid : register(t2);
 Texture2D<float4> ratio_high : register(t3);
 Texture2D<float4> fit_state : register(t4);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float pad; };
+cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float saturation; };
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -117,6 +122,21 @@ float3 srgb_to_linear(float3 c) {
 }
 
 float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+// Hue in degrees, 0 to 360 (0 red, 60 yellow, 120 green, 240 blue).
+float hue(float3 c) {
+    float top = max(c.r, max(c.g, c.b)), bottom = min(c.r, min(c.g, c.b)), range = top - bottom;
+    if (range <= 1e-6) return 0.0;
+    float h = top == c.r ? (c.g - c.b) / range : top == c.g ? 2.0 + (c.b - c.r) / range : 4.0 + (c.r - c.g) / range;
+    return frac(h / 6.0) * 360.0;
+}
+
+// How much saturation a colour gets: none from orange to yellow (about 15 to 75 degrees, which holds browns too), the
+// full amount for reds below about 5 degrees and from yellow-green on, with a soft change in between.
+float saturation_weight(float3 c) {
+    float h = hue(c);
+    return 1.0 - smoothstep(5.0, 15.0, h) * (1.0 - smoothstep(75.0, 90.0, h));
+}
 
 // Samples of Proper Shaders' curve from scene to picture, as averages of log brightness: in the midtones (target 0)
 // and in the bright areas below white (target 1), each (log picture, log scene, share).
@@ -177,7 +197,14 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         // Stage 1: expand the SDR picture.
         gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
     }
-    return float4(c * paper * gain, 1.0);
+    // Saturation: colours pushed away from grey at the same brightness. In scRGB a channel may go below 0, which is a
+    // colour outside the SDR range that an HDR display can show. Yellows, oranges and browns are left out, such as
+    // dirt, sand and the yellow of a colour filter. Reds, greens, blues and purples get it, such as car paint, signs,
+    // the sky and foliage.
+    float3 hdr = c * gain;
+    float y = luma(hdr);
+    hdr = y + (hdr - y) * (1.0 + saturation * saturation_weight(hdr));
+    return float4(hdr * paper, 1.0);
 }
 )";
 
@@ -870,7 +897,7 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         double seconds = g_out.last_fit_time.QuadPart ? (double)(now.QuadPart - g_out.last_fit_time.QuadPart) / frequency.QuadPart : 1.0;
         if (measure) g_out.last_fit_time = now;
         tone[6] = (float)(1.0 - std::exp(-std::min(seconds, 1.0) / 0.5));
-        tone[7] = 0.0f;
+        tone[7] = g_settings.saturation;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -977,8 +1004,27 @@ void check_align_key() {
     tell(text);
 }
 
+/* The saturation key steps through 0, 10, 20, 30 and 50 %, and saves the value in the ini. */
+void check_saturation_key() {
+    static bool was_down = false;
+    static const float kSteps[] = {0.0f, 0.1f, 0.2f, 0.3f, 0.5f};
+    bool down = (GetAsyncKeyState(g_settings.saturation_key) & 0x8000) != 0;
+    if (down == was_down) return;
+    was_down = down;
+    if (!down || !g_out.window || GetForegroundWindow() != GetAncestor(g_out.window, GA_ROOT)) return;
+    int next = 0;
+    while (next < 5 && kSteps[next] <= g_settings.saturation + 1e-3f) next++;
+    g_settings.saturation = kSteps[next < 5 ? next : 0];
+    char text[96];
+    std::snprintf(text, sizeof text, "%.2f", g_settings.saturation);
+    WritePrivateProfileStringA("HDR", "Saturation", text, g_ini);
+    std::snprintf(text, sizeof text, "HDR saturation %.0f%%", g_settings.saturation * 100);
+    tell(text);
+}
+
 void check_toggle_key() {
     check_align_key();
+    check_saturation_key();
     static bool was_down = false;
     static int frames = 0;
     if (g_settings.test_toggle_every_frames > 0 && ++frames % g_settings.test_toggle_every_frames == 0) return toggle();
