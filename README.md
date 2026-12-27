@@ -1,64 +1,73 @@
 # HDR Output
 
-Real HDR for GTA San Andreas.
+Shows GTA San Andreas in HDR on an HDR screen, together with [SA Proper Shaders](https://www.patreon.com/djjr). Lamps, the sun and other bright things become brighter than a normal screen can show them, and the rest of the picture looks as before.
 
-An add-on for GTA San Andreas. It is part of [my custom GTA San Andreas mod set](https://github.com/Jorl17/gtasa-mods), the way in which I play the game. That repository lists all the parts.
+This is one part of [my custom GTA San Andreas mod set](https://github.com/Jorl17/gtasa-mods), the way in which I play the game.
 
 ## What you need
 
-- GTA San Andreas **1.0 US** (`gta_sa.exe`). Other versions have other addresses, and Steam and Rockstar copies must be downgraded first.
+- GTA San Andreas **1.0 US** (`gta_sa.exe`). If you have the Steam or the Rockstar version, downgrade it to 1.0 US first.
 - [Mod Loader](https://github.com/thelink2012/modloader) and an [ASI loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
-- [SA Proper Shaders](https://www.patreon.com/djjr) 12-26 by Junior_Djjr and Jéssica Natália. The highlights need its upscaler.
+- [SA Proper Shaders](https://www.patreon.com/djjr) 12-26 by Junior_Djjr and Jéssica Natália. The bright highlights need its upscaler.
 - Windows 11 with HDR switched on, and an HDR screen.
+- [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), to build the add-on. There is no finished file to download yet.
 
 ## Install
 
 1. Install everything under "What you need".
-2. Build the add-on, see "Build". There are no ready builds here yet.
-3. Close the game and put the `.asi` file and the `.ini` file into a new folder in `modloader`, for example `modloader/HDR Output/`.
-4. Start the game. The `.log` file next to the add-on says whether it works. To remove the add-on, delete the files again.
+2. Download this repository and build the add-on, see [Build and tests](#build-and-tests). You get the file `AppRecipes.HdrOutput.asi`.
+3. Close the game. Make a new folder in `modloader`, for example `modloader/HDR Output`, and copy `AppRecipes.HdrOutput.asi` and `AppRecipes.HdrOutput.ini` into it.
+4. Start the game. Then open `AppRecipes.HdrOutput.log`, which is in the same folder. A line that starts with `HDR output on` means that the game is shown in HDR. The line `Real HDR: copying Proper Shaders' scene` means that the highlights work too.
 
-I install my own setup with [App Recipes](https://github.com/Jorl17/app-recipes), my personal tool that puts a whole modded game together from a recipe. You do not need it for this add-on.
+To remove the add-on, delete that folder.
 
-## Details
-
-HDR output for GTA San Andreas with SA Proper Shaders. Direct3D 9 cannot show HDR on Windows, so we take the finished
-frame from the game's Direct3D 9Ex device (below Proper Shaders), share it with Direct3D 11 and show it in a 16-bit
-float scRGB swap chain on the game window.
-
-Highlights (Mode = 1): at the start of SA Proper Shaders' SimulateHDR Composite pass we copy its 16-bit scene
-(HdrSceneTex) into a texture shared with Direct3D 11. Each frame we fit Proper Shaders' curve from scene to picture as
-picture = c * scene^p, from the midtones and the bright areas below white, and continue it past white: a highlight shows
-as bright as that curve says, up to PeakNits. Up to white the picture stays as Proper Shaders made it. Mode = 0 instead
-stretches the finished SDR picture.
-
-HDR lights: with an "HDR lights" colour filter style from AppRecipes.ProperShadersFilters.asi, we also raise everything
-that is several times brighter than the midtones of the scene, at night only. With every other style the output does
-not change.
-
-The game's device is a plain Direct3D 9 device. d3d9.dll lets it share textures only when a field of the device object
-holds a set value; we read the field from d3d9.dll's CreateTexture code, confirm it on a throwaway device and set it
-only around our own CreateTexture. Present and Reset are hooked in their code, because Proper Shaders calls the
-functions it read from the vtable directly.
-
-Test mode ([Test] StartNewGame = 1, ExitAfterSeconds = N): skips the intro videos and cutscenes, starts a new game,
-and after N seconds writes a report and pictures of the same frame drawn both ways, then closes the game.
-
-Settings: AppRecipes.HdrOutput.ini next to the ASI. With Enabled = 0, or when a step fails, the game shows its
-frames through Direct3D 9 as before, and AppRecipes.HdrOutput.log says why.
-
-Build with llvm-mingw:
-
-    i686-w64-mingw32-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -shared -s -static hdr.cpp -o AppRecipes.HdrOutput.asi -ld3d9 -ld3d11 -ldxgi
-
-With `[Test] StatusReport = 1` in the ini, we log the state of the output at frames 1 and 60 and then every 1200 frames. The game waits for the graphics card each time, so leave it at 0 for normal play.
+I normally install my whole game with [App Recipes](https://github.com/Jorl17/app-recipes), my personal installer. You do not need it here.
 
 ## Settings
 
-`AppRecipes.HdrOutput.ini` has the settings, each with an explanation.
+The settings are in `AppRecipes.HdrOutput.ini`. The keys are Windows virtual-key codes.
 
-Tests: `test_frames.cpp`, `test_mode.cpp`. The comment at the top of each one says how to run it.
+- `PeakNits`: the brightness of the brightest highlights. Set it to what your screen can show.
+- `PaperWhiteNits`: the brightness of white text and of everything up to white.
+- `Mode`: 1 takes the highlights from the scene of Proper Shaders. 0 stretches the finished picture, so everything bright becomes brighter. 2 shows the picture without HDR.
+- `ToggleKey`: F9 switches between the three modes while you play.
+- `Saturation`: from 0 to 1, moves reds, bright oranges, greens, blues and purples into the wider colours of HDR. F7 (`SaturationKey`) goes through 0, 10, 20, 30 and 50 %.
+- `SceneOffset`: which scene belongs to the picture, because the upscaler shows pictures later. A wrong value looks like bright trails behind moving lights. F10 (`AlignKey`) goes through the values, and Shift+F10 goes back. The F10 menu of SleekConfig uses the same key, so change one of them when you use both.
+- `HighlightPower`: only for mode 0. A higher value leaves more of the picture unchanged.
+- `Enabled`: 0 turns the add-on off.
+
+With [Settings Menu](https://github.com/Jorl17/gtasa-settings-menu) you can change the mode, the two brightness values and the saturation while you play. [Proper Shaders Filters](https://github.com/Jorl17/gtasa-proper-filters) adds colour filters with "HDR lights" in their name, which make lamps, signs and windows brighter at night.
+
+For tests, you can add a section `[Test]`. `StartNewGame = 1` skips the intro and starts a new game, and `ExitAfterSeconds = 20` writes a report with pictures after 20 seconds and closes the game. `StatusReport = 1` writes the state of the output to the log regularly. It slows the game down, so leave it out while you play.
+
+## How it works
+
+**The problem.** Direct3D 9 cannot show HDR on Windows. Proper Shaders calculates the scene with 16 bits per colour, so the brightness of lamps and the sun is known, but it is lost when the picture is made for a normal screen.
+
+**Showing the picture.** We take the finished frame from the Direct3D 9 device of the game, share it with Direct3D 11 and show it in the game window with a 16-bit scRGB swap chain. The game has a plain Direct3D 9 device, and `d3d9.dll` lets such a device share textures only when one of its fields has a certain value. We read the place of this field from the code of `d3d9.dll`, test it on a separate device, and set it only while we create our textures. We hook `Present` and `Reset` at the start of their code, because Proper Shaders calls both directly.
+
+**Highlights.** We copy the 16-bit scene of Proper Shaders (`HdrSceneTex`). In each frame we work out the curve from scene to picture, as `picture = c * scene^p`, and continue it above white up to `PeakNits`. Up to white, the picture stays as Proper Shaders made it.
+
+**When something fails,** the game shows its frames through Direct3D 9 as before, and the log contains the reason.
+
+[HDR-for-Proper-Shaders.md](HDR-for-Proper-Shaders.md) explains each step in detail. [PORTING.md](PORTING.md) lists every address and how to find it in another version.
+
+## Build and tests
+
+Put the `bin` folder of llvm-mingw in `PATH` and run this in a shell such as Git Bash:
+
+    sh build.sh
+
+`build.sh` builds only the add-on.
+
+Both tests need an empty folder and no file of the game. Build them like this:
+
+    i686-w64-mingw32-clang++ -std=c++17 -O1 -static -Wl,--image-base=0x400000,--no-dynamicbase -o test_frames.exe test_frames.cpp -ld3d9 -ld3d11 -ldxgi -lgdi32
+    i686-w64-mingw32-clang++ -std=c++17 -O1 -static -o test_mode.exe test_mode.cpp -ld3d9 -ld3d11 -ldxgi -lgdi32
+
+- `test_frames.exe <empty folder>` shows frames with known colours on your graphics card, checks that picture and scene belong together, and measures how long the processor waits.
+- `test_mode.exe <empty folder>` checks that the mode is read from the settings and saved by the key.
 
 ## Licence
 
-GNU General Public License, version 3, see [LICENSE](LICENSE). GTA San Andreas belongs to Rockstar Games, and the other mods to their authors. This project has no connection to them.
+GNU General Public License, version 3, see [LICENSE](LICENSE). GTA San Andreas belongs to Rockstar Games, and the other mods belong to their authors. This project has no connection to them.
