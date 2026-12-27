@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include "../plugin-log/plugin_log.h"
 #include <d3d9.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
@@ -37,20 +38,13 @@ DWORD g_main_thread;
 char g_log[MAX_PATH];
 
 void log_line(const char *format, ...) {
-    FILE *f = std::fopen(g_log, "a");
-    if (!f) return;
-    SYSTEMTIME t;
-    GetLocalTime(&t);
-    std::fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     va_list args;
     va_start(args, format);
-    std::vfprintf(f, format, args);
+    plugin_log_v(g_log, format, args);
     va_end(args);
-    std::fputc('\n', f);
-    std::fclose(f);
 }
 
-enum { MODE_STRETCH = 0, MODE_SCENE = 1, MODE_OFF = 3 }; // 2 is the shader's diagnostics
+enum { MODE_STRETCH = 0, MODE_SCENE = 1, MODE_OFF = 2, MODE_DIAGNOSTICS = 3 }; // Mode in the ini is 0 to 2
 
 struct Settings {
     bool enabled = true;
@@ -62,7 +56,9 @@ struct Settings {
     bool test_start_new_game = false;
     int test_exit_after_seconds = 0;
     bool debug_fake_scene = false;
+    bool status_report = false;       // log the state of the output now and then, which waits for the graphics card
     bool log_brightness = false;      // write the brightness of the picture and the scene to a CSV file
+    bool wait_for_frame = false;      // show the newest frame, and let the processor wait for the graphics card each time
     int test_toggle_every_frames = 0; // test: switch as with the toggle key every N frames // use the finished frame as the scene, to test the scene path without Proper Shaders
     float paper_white_nits = 203.0f;
     float peak_nits = 600.0f;
@@ -79,27 +75,41 @@ float ini_float(const char *ini, const char *key, float fallback) {
     return text[0] ? (float)std::atof(text) : fallback;
 }
 
-void read_settings() {
+/* The settings that can change while the game runs. */
+void read_picture_settings() {
     const char *ini = g_ini;
-    std::snprintf(g_ini, sizeof g_ini, "%sAppRecipes.HdrOutput.ini", g_dir);
-    g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
-    g_settings.mode = (int)GetPrivateProfileIntA("HDR", "Mode", 1, ini);
-    g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
-    g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
-    char offset[16];
-    GetPrivateProfileStringA("HDR", "SceneOffset", "2", offset, sizeof offset, ini);
-    g_settings.scene_offset = std::clamp(std::atoi(offset), -(kPictureRing - 1), kSceneRing - 1);
-    g_settings.align_key = (int)GetPrivateProfileIntA("HDR", "AlignKey", VK_F10, ini);
+    const int mode = (int)GetPrivateProfileIntA("HDR", "Mode", MODE_SCENE, ini);
+    g_settings.mode = mode >= MODE_STRETCH && mode <= MODE_OFF ? mode : MODE_SCENE;
     g_settings.paper_white_nits = ini_float(ini, "PaperWhiteNits", g_settings.paper_white_nits);
     g_settings.peak_nits = ini_float(ini, "PeakNits", g_settings.peak_nits);
     g_settings.highlight_power = ini_float(ini, "HighlightPower", g_settings.highlight_power);
     g_settings.saturation = std::clamp(ini_float(ini, "Saturation", g_settings.saturation), 0.0f, 1.0f);
-    g_settings.saturation_key = (int)GetPrivateProfileIntA("HDR", "SaturationKey", VK_F7, ini);
     if (g_settings.peak_nits < g_settings.paper_white_nits) g_settings.peak_nits = g_settings.paper_white_nits;
+}
+
+/* The App Recipes page in the SleekConfig menu calls this after it writes to our ini. */
+extern "C" __declspec(dllexport) void AppRecipes_ReadSettings() {
+    read_picture_settings();
+}
+
+void read_settings() {
+    const char *ini = g_ini;
+    std::snprintf(g_ini, sizeof g_ini, "%sAppRecipes.HdrOutput.ini", g_dir);
+    g_settings.enabled = GetPrivateProfileIntA("HDR", "Enabled", 1, ini) != 0;
+    g_settings.toggle_key = (int)GetPrivateProfileIntA("HDR", "ToggleKey", VK_F9, ini);
+    g_settings.scene_copy_at_present = GetPrivateProfileIntA("HDR", "SceneCopyAtPresent", 0, ini) != 0;
+    g_settings.wait_for_frame = GetPrivateProfileIntA("HDR", "WaitForFrame", 0, ini) != 0;
+    char offset[16];
+    GetPrivateProfileStringA("HDR", "SceneOffset", "2", offset, sizeof offset, ini);
+    g_settings.scene_offset = std::clamp(std::atoi(offset), -(kPictureRing - 1), kSceneRing - 1);
+    g_settings.align_key = (int)GetPrivateProfileIntA("HDR", "AlignKey", VK_F10, ini);
+    read_picture_settings();
+    g_settings.saturation_key = (int)GetPrivateProfileIntA("HDR", "SaturationKey", VK_F7, ini);
     g_settings.test_start_new_game = GetPrivateProfileIntA("Test", "StartNewGame", 0, ini) != 0;
     g_settings.test_exit_after_seconds = (int)GetPrivateProfileIntA("Test", "ExitAfterSeconds", 0, ini);
     g_settings.debug_fake_scene = GetPrivateProfileIntA("Test", "FakeScene", 0, ini) != 0;
     g_settings.test_toggle_every_frames = (int)GetPrivateProfileIntA("Test", "ToggleEveryFrames", 0, ini);
+    g_settings.status_report = GetPrivateProfileIntA("Test", "StatusReport", 0, ini) != 0;
     g_settings.log_brightness = GetPrivateProfileIntA("Test", "LogBrightness", 0, ini) != 0;
 }
 
@@ -110,7 +120,7 @@ Texture2D<float4> ratio_mid : register(t2);
 Texture2D<float4> ratio_high : register(t3);
 Texture2D<float4> fit_state : register(t4);
 SamplerState point_sampler : register(s0);
-cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float saturation; };
+cbuffer Tone : register(b0) { float paper; float peak; float power; float has_scene; float ratio_mip; float use_scene; float blend; float saturation; float lights; float distorted; float2 unused; };
 
 float4 vs(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
     uv = float2((id << 1) & 2, id & 2);
@@ -145,26 +155,37 @@ float saturation_weight(float3 c, float brightest) {
     return 1.0 - max(yellow, orange * dark);
 }
 
+// How much a pixel counts as a light at night, 0 to 1: it is several times brighter than the midtones of the scene and
+// not dark in the picture. We use the brightest channel, so that red and blue signs count as much as white lamps. White
+// text of the HUD is bright only in the picture, so it does not count.
+float light_weight(float3 picture, float3 in_scene, float log_midtones) {
+    float shown = max(picture.r, max(picture.g, picture.b)), source = max(in_scene.r, max(in_scene.g, in_scene.b));
+    float stands_out = smoothstep(2.5, 7.0, source * exp(-log_midtones));
+    return stands_out * smoothstep(0.06, 0.35, shown);
+}
+
 // Samples of Proper Shaders' curve from scene to picture, as averages of log brightness: in the midtones (target 0)
 // and in the bright areas below white (target 1), each (log picture, log scene, share).
 // Target 2 has the average log brightness of the whole picture and scene, for LogBrightness.
 struct Ratios { float4 mid : SV_Target0; float4 high : SV_Target1; float4 all : SV_Target2; };
 Ratios ps_ratio(float4 pos : SV_Position, float2 uv : TEXCOORD0) {
-    float ys = luma(srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb)));
-    float yh = luma(max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0));
+    float3 shown = srgb_to_linear(saturate(frame.SampleLevel(point_sampler, uv, 0).rgb));
+    float3 source = max(scene.SampleLevel(point_sampler, uv, 0).rgb, 0.0);
+    float ys = luma(shown), yh = luma(source);
     float ls = log(max(ys, 1e-5)), lh = log(max(yh, 1e-5));
     float m = (ys > 0.02 && ys < 0.35 && yh > 1e-4) ? 1.0 : 0.0;
     float h = (ys > 0.6 && ys < 0.95 && yh > 1e-4) ? 1.0 : 0.0;
     Ratios r;
     r.mid = float4(m * ls, m * lh, m, m * (ls - lh) * (ls - lh)); // w: for the scatter of the ratio
-    r.high = float4(h * ls, h * lh, h, 0);
+    float4 fit = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
+    r.high = float4(h * ls, h * lh, h, lights > 0.0 && fit.z > 0.5 ? light_weight(shown, source, fit.w) : 0.0); // w: for the log
     r.all = float4(ls, lh, 1, 0);
     return r;
 }
 
 // Proper Shaders' curve from scene to picture, fitted as picture = c * scene^p through the midtones and the bright
 // areas below white, and blended into the last fit by `blend` per frame, so it glides instead of jumping as the view
-// changes. Output (log c, p, valid, 0). With too few bright samples the exponent keeps its last value.
+// changes. Output (log c, p, valid, log brightness of the scene in the midtones). With too few bright samples the exponent keeps its last value.
 float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
     float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
@@ -176,7 +197,7 @@ float4 ps_fit(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
         float ls_h = b.x / b.z, lh_h = b.y / b.z;
         if (lh_h - lh_m > 0.1) p = clamp((ls_h - ls_m) / (lh_h - lh_m), 0.5, 4.0);
     }
-    float4 now = float4(ls_m - p * lh_m, p, 1.0, 0.0);
+    float4 now = float4(ls_m - p * lh_m, p, 1.0, lh_m);
     return last.z > 0.5 ? lerp(last, now, blend) : now;
 }
 
@@ -187,22 +208,27 @@ float4 ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float gain;
     float4 a = ratio_mid.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
     float4 b = ratio_high.SampleLevel(point_sampler, float2(0.5, 0.5), ratio_mip);
-    if (use_scene > 2.5) return float4(c * paper, 1.0);                     // off: the SDR picture unchanged
-    if (use_scene > 1.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
+    if (use_scene > 2.5) return float4(a.z, b.z, has_scene, use_scene); // diagnostics: what the shader reads
+    if (use_scene > 1.5) return float4(c * paper, 1.0);                 // off: the SDR picture unchanged
     float4 fit = fit_state.SampleLevel(point_sampler, float2(0.5, 0.5), 0);
+    float stretched = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power); // stage 1: expand the SDR picture
     if (use_scene > 0.5 && has_scene > 0.5 && fit.z > 0.5) {
         // Real HDR: Proper Shaders' curve (see ps_fit), continued past white. A bright pixel shows as bright as that
         // curve says, up to the peak. Midtones and colours stay as Proper Shaders made them.
         float p = fit.y, log_c = fit.x;
-        float yh = luma(max(scene.Sample(point_sampler, uv).rgb, 0.0));
+        float3 source = max(scene.Sample(point_sampler, uv).rgb, 0.0);
+        float yh = luma(source);
         float wanted = exp(log_c + p * log(max(yh, 1e-5)));
         float w = smoothstep(0.6, 0.95, ys);
         // A soft shoulder: the extra brightness approaches the peak gradually instead of being cut off at it.
         float extra = max(wanted / max(ys, 1e-4) - 1.0, 0.0), room = top - 1.0;
         gain = lerp(1.0, 1.0 + room * extra / (extra + room), w);
+        // The "HDR lights" filter styles: lamps, their glow, signs and windows at night also rise, up to 1 + lights.
+        if (lights > 0.0) gain = max(gain, min(1.0 + lights * light_weight(c, source, fit.w), top / max(ys, 1e-4)));
+        // While a mod distorts the picture, the scene does not match it pixel by pixel (see picture_distortion).
+        gain = lerp(gain, stretched, distorted);
     } else {
-        // Stage 1: expand the SDR picture.
-        gain = 1.0 + (top - 1.0) * pow(max(ys, 0.0), power);
+        gain = stretched;
     }
     // Saturation: colours pushed away from grey at the same brightness. In scRGB a channel may go below 0, which is a
     // colour outside the SDR range that an HDR display can show. Yellows and browns are left out, such as dirt, sand
@@ -223,18 +249,53 @@ template <class T> void release(T *&p) {
     p = nullptr;
 }
 
+struct Shared { // a texture of Direct3D 9 that Direct3D 11 reads
+    IDirect3DTexture9 *tex9 = nullptr;
+    IDirect3DSurface9 *surface9 = nullptr;
+    IDirect3DQuery9 *done9 = nullptr; // whether the graphics card has finished the last copy into it
+    HANDLE handle = nullptr;
+    ID3D11Texture2D *tex11 = nullptr;
+    ID3D11ShaderResourceView *view = nullptr;
+};
+
+/* While we show one frame, the graphics card draws the next one. If we showed the newest frame, the processor would
+ * have to wait in every frame until the graphics card has finished it, and then the graphics card would wait for the
+ * processor. So we copy into one of kFrames textures in turn and show the one from the frame before. */
+const int kFrames = 2;
+
+/* What App Recipes Recorder writes down: milliseconds that we waited for the graphics card, milliseconds in Present, the frames that we
+ * showed, and the refreshes of the screen until the last one of them. */
+struct Times { double waited = 0, presented = 0, frames = 0, refreshes = 0; };
+Times g_times;
+
+double milliseconds() {
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return (double)now.QuadPart * 1000 / (double)frequency.QuadPart;
+}
+
+extern "C" __declspec(dllexport) void __cdecl AppRecipes_Times(double *out) { std::memcpy(out, &g_times, sizeof g_times); }
+
+void wait_for_copy(IDirect3DQuery9 *done) {
+    if (!done) return;
+    const double start = milliseconds();
+    while (done->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE && milliseconds() - start < 1000) YieldProcessor();
+    g_times.waited += milliseconds() - start;
+}
+
 /* A Direct3D 9 device that presents to the game window, with the texture it shares with Direct3D 11. In the menu
  * the game's own device presents; in the game Proper Shaders' upscaler bridge presents the upscaled frame from one of
  * its Direct3D 9Ex devices. */
 struct Source {
     IDirect3DDevice9 *dev9 = nullptr;
-    IDirect3DTexture9 *shared9 = nullptr;
-    IDirect3DSurface9 *shared9_surface = nullptr;
-    IDirect3DQuery9 *done9 = nullptr;
-    HANDLE shared_handle = nullptr;
+    Shared frames[kFrames];
+    unsigned copied = 0; // how many frames we have copied since the textures exist
+    DWORD last_copy = 0; // when, in milliseconds
     UINT width = 0, height = 0;
     int frames_until_retry = 0;
     bool told_waiting = false;
+    /* Those of the frame that we show now. */
     ID3D11Texture2D *shared11 = nullptr;
     ID3D11ShaderResourceView *shared_view = nullptr;
 };
@@ -270,14 +331,21 @@ DWORD *share_flag_in(IDirect3DDevice9 *dev);
 bool share_flag_found();
 DWORD share_flag_value();
 
+void release_shared(Shared &f) {
+    release(f.done9);
+    release(f.view);
+    release(f.tex11);
+    release(f.surface9);
+    release(f.tex9);
+    f.handle = nullptr;
+}
+
 void release_size_dependent(Source &s) {
-    release(s.done9);
-    release(s.shared_view);
-    release(s.shared11);
-    release(s.shared9_surface);
-    release(s.shared9);
-    s.shared_handle = nullptr;
+    for (Shared &f : s.frames) release_shared(f);
+    s.shared11 = nullptr;
+    s.shared_view = nullptr;
     s.width = s.height = 0;
+    s.copied = 0;
 }
 
 Source *source_for(IDirect3DDevice9 *dev, bool create) {
@@ -441,7 +509,7 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
     sampler.MaxLOD = D3D11_FLOAT32_MAX; // the ratios are read from the last mip level
     g_out.dev11->CreateSamplerState(&sampler, &g_out.sampler);
     D3D11_BUFFER_DESC buffer = {};
-    buffer.ByteWidth = 32;
+    buffer.ByteWidth = 48;
     buffer.Usage = D3D11_USAGE_DYNAMIC;
     buffer.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -453,21 +521,24 @@ bool create_d3d11(IDirect3DDevice9 *dev9) {
 }
 
 bool ensure_size(Source &s, UINT width, UINT height) {
-    if (s.shared9 && s.width == width && s.height == height) return true;
+    if (s.width && s.width == width && s.height == height) return true;
     if (s.frames_until_retry > 0) return s.frames_until_retry--, false;
     release_size_dependent(s);
-    HRESULT hr = s.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                           &s.shared9, &s.shared_handle);
-    if (hr == D3DERR_INVALIDCALL) {
-        find_share_flag();
-        DWORD *flag = share_flag_found() ? share_flag_in(s.dev9) : nullptr;
-        if (flag) {
-            DWORD before = *flag;
-            *flag = share_flag_value();
-            hr = s.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
-                                           &s.shared9, &s.shared_handle);
-            *flag = before;
+    HRESULT hr = S_OK;
+    for (Shared &f : s.frames) {
+        auto create = [&] { return s.dev9->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &f.tex9, &f.handle); };
+        hr = create();
+        if (hr == D3DERR_INVALIDCALL) {
+            find_share_flag();
+            DWORD *flag = share_flag_found() ? share_flag_in(s.dev9) : nullptr;
+            if (flag) {
+                DWORD before = *flag;
+                *flag = share_flag_value();
+                hr = create();
+                *flag = before;
+            }
         }
+        if (FAILED(hr)) break;
     }
     if (hr == D3DERR_INVALIDCALL) {
         /* Texture sharing is not on for this device yet. */
@@ -479,13 +550,15 @@ bool ensure_size(Source &s, UINT width, UINT height) {
     if (FAILED(hr)) return fail("creating the shared Direct3D 9 texture", hr), false;
     if (s.told_waiting) log_line("Texture sharing is on.");
     s.told_waiting = false;
-    s.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &s.done9);
     if (!g_out.dev11 && !create_d3d11(s.dev9)) return false;
-    s.shared9->GetSurfaceLevel(0, &s.shared9_surface);
-    hr = g_out.dev11->OpenSharedResource(s.shared_handle, __uuidof(ID3D11Texture2D), (void **)&s.shared11);
-    if (FAILED(hr)) return fail("opening the shared texture in Direct3D 11", hr), false;
-    hr = g_out.dev11->CreateShaderResourceView(s.shared11, nullptr, &s.shared_view);
-    if (FAILED(hr)) return fail("creating the shader resource view", hr), false;
+    for (Shared &f : s.frames) {
+        s.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &f.done9);
+        f.tex9->GetSurfaceLevel(0, &f.surface9);
+        hr = g_out.dev11->OpenSharedResource(f.handle, __uuidof(ID3D11Texture2D), (void **)&f.tex11);
+        if (FAILED(hr)) return fail("opening the shared texture in Direct3D 11", hr), false;
+        hr = g_out.dev11->CreateShaderResourceView(f.tex11, nullptr, &f.view);
+        if (FAILED(hr)) return fail("creating the shader resource view", hr), false;
+    }
     s.width = width;
     s.height = height;
 
@@ -506,13 +579,12 @@ bool ensure_size(Source &s, UINT width, UINT height) {
  * Composite pass into a texture shared with Direct3D 11. */
 struct Scene {
     IDirect3DDevice9 *dev9 = nullptr;           // the game's device
-    IDirect3DBaseTexture9 *proper = nullptr;    // HdrSceneTex as last bound, not referenced
-    IDirect3DTexture9 *shared9 = nullptr;
-    IDirect3DSurface9 *shared9_surface = nullptr;
-    IDirect3DQuery9 *done9 = nullptr;
-    HANDLE handle = nullptr, opened_handle = nullptr;
+    IDirect3DBaseTexture9 *proper = nullptr;    // HdrSceneTex as last bound, with a reference of ours
+    Shared frames[kFrames]; // copy number n is in frames[n % kFrames]
+    LONG first_copy = 0;    // the number of the first copy in these textures
     UINT width = 0, height = 0;
     volatile bool copied = false, failed = false;
+    /* Those of the copy that we show now. */
     ID3D11Texture2D *tex11 = nullptr;
     ID3D11ShaderResourceView *view = nullptr;
     /* The last kSceneRing scenes. With Proper Shaders' upscaler on, the picture shown and the scene can be from different
@@ -521,57 +593,107 @@ struct Scene {
     ID3D11ShaderResourceView *ring_view[kSceneRing] = {};
     volatile LONG copies = 0;
     LONG ringed = 0;
+    volatile bool effects_ran = false; // Proper Shaders bound a texture since the last picture we showed
+    LONG copies_shown = 0;
+    int pictures_without_copy = 0;
     CRITICAL_SECTION lock;
 };
 Scene g_scene;
 
+void release_scene_textures() {
+    for (Shared &f : g_scene.frames) release_shared(f);
+    g_scene.tex11 = nullptr;
+    g_scene.view = nullptr;
+    g_scene.copied = false;
+    g_scene.width = g_scene.height = 0;
+}
+
 void release_scene9() {
     EnterCriticalSection(&g_scene.lock);
-    g_scene.copied = false;
-    release(g_scene.done9);
-    release(g_scene.shared9_surface);
-    release(g_scene.shared9);
-    g_scene.handle = nullptr;
-    g_scene.width = g_scene.height = 0;
-    g_scene.proper = nullptr;
+    release_scene_textures();
+    release(g_scene.proper);
     LeaveCriticalSection(&g_scene.lock);
+}
+
+void set_scene_texture(IDirect3DBaseTexture9 *tex) {
+    if (tex == g_scene.proper) return;
+    EnterCriticalSection(&g_scene.lock);
+    if (tex) tex->AddRef();
+    release(g_scene.proper);
+    g_scene.proper = tex;
+    LeaveCriticalSection(&g_scene.lock);
+}
+
+/* Proper Shaders releases its scene texture when its features change, for example when SimulateHDR is switched off.
+ * Then the only reference left is ours, and the scene we copied last is out of date. */
+void drop_released_scene() {
+    EnterCriticalSection(&g_scene.lock);
+    if (g_scene.proper) {
+        g_scene.proper->AddRef();
+        if (g_scene.proper->Release() == 1) {
+            log_line("Real HDR: Proper Shaders released its scene; using the expanded picture until there is a new one.");
+            release_scene9();
+        }
+    }
+    LeaveCriticalSection(&g_scene.lock);
+}
+
+/* Whether Proper Shaders draws the world and the Composite pass, where we copy the scene, does not run any more, as
+ * with SimulateHDR off. In the menu and in a pause the last scene still belongs to the picture. */
+bool scene_out_of_date() {
+    const bool paused = *(volatile BYTE *)0xBA67A4 || *(volatile BYTE *)0xB7CB48 || *(volatile BYTE *)0xB7CB49;
+    const LONG copies = g_scene.copies;
+    if (copies != g_scene.copies_shown) g_scene.pictures_without_copy = 0;
+    else if (g_scene.effects_ran && !paused && g_scene.pictures_without_copy < 1000) g_scene.pictures_without_copy++;
+    g_scene.copies_shown = copies;
+    g_scene.effects_ran = false;
+    if (g_scene.pictures_without_copy == 30) log_line("Real HDR: Proper Shaders draws no HDR scene; using the expanded picture.");
+    return g_scene.pictures_without_copy >= 30;
 }
 
 /* On the thread that runs the Composite pass. */
 void copy_scene() {
+    drop_released_scene();
     if (g_scene.failed || !g_scene.dev9 || !g_scene.proper || !g_settings.enabled || g_settings.mode != MODE_SCENE) return;
     EnterCriticalSection(&g_scene.lock);
     IDirect3DTexture9 *proper = nullptr;
     if (SUCCEEDED(g_scene.proper->QueryInterface(__uuidof(IDirect3DTexture9), (void **)&proper))) {
         D3DSURFACE_DESC d;
         proper->GetLevelDesc(0, &d);
-        if (!g_scene.shared9 || g_scene.width != d.Width || g_scene.height != d.Height) {
-            release(g_scene.done9);
-            release(g_scene.shared9_surface);
-            release(g_scene.shared9);
-            g_scene.handle = nullptr;
+        if (!g_scene.width || g_scene.width != d.Width || g_scene.height != d.Height) {
+            release_scene_textures();
             find_share_flag();
             DWORD *flag = share_flag_found() ? share_flag_in(g_scene.dev9) : nullptr;
             DWORD before = flag ? *flag : 0;
             if (flag) *flag = share_flag_value();
-            HRESULT hr = g_scene.dev9->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
-                                                      D3DPOOL_DEFAULT, &g_scene.shared9, &g_scene.handle);
+            HRESULT hr = S_OK;
+            for (Shared &f : g_scene.frames)
+                if (SUCCEEDED(hr))
+                    hr = g_scene.dev9->CreateTexture(d.Width, d.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
+                                                      D3DPOOL_DEFAULT, &f.tex9, &f.handle);
             if (flag) *flag = before;
             if (FAILED(hr)) {
                 log_line("Real HDR off: creating the shared scene texture failed (0x%08lX); using the expanded picture.", (unsigned long)hr);
                 g_scene.failed = true;
             } else {
-                g_scene.shared9->GetSurfaceLevel(0, &g_scene.shared9_surface);
-                g_scene.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &g_scene.done9);
+                for (Shared &f : g_scene.frames) {
+                    f.tex9->GetSurfaceLevel(0, &f.surface9);
+                    g_scene.dev9->CreateQuery(D3DQUERYTYPE_EVENT, &f.done9);
+                }
+                g_scene.first_copy = g_scene.copies + 1;
                 g_scene.width = d.Width;
                 g_scene.height = d.Height;
                 log_line("Real HDR: copying Proper Shaders' scene, %ux%u, format %d.", d.Width, d.Height, (int)d.Format);
             }
         }
         IDirect3DSurface9 *src = nullptr;
-        if (g_scene.shared9_surface && SUCCEEDED(proper->GetSurfaceLevel(0, &src))) {
-            if (SUCCEEDED(g_scene.dev9->StretchRect(src, nullptr, g_scene.shared9_surface, nullptr, D3DTEXF_NONE))) {
-                if (g_scene.done9) g_scene.done9->Issue(D3DISSUE_END);
+        Shared &fresh = g_scene.frames[(g_scene.copies + 1) % kFrames];
+        if (fresh.surface9 && SUCCEEDED(proper->GetSurfaceLevel(0, &src))) {
+            if (SUCCEEDED(g_scene.dev9->StretchRect(src, nullptr, fresh.surface9, nullptr, D3DTEXF_NONE))) {
+                if (fresh.done9) {
+                    fresh.done9->Issue(D3DISSUE_END);
+                    fresh.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH);
+                }
                 g_scene.copied = true;
                 InterlockedIncrement(&g_scene.copies);
             }
@@ -582,23 +704,24 @@ void copy_scene() {
     LeaveCriticalSection(&g_scene.lock);
 }
 
-/* On the thread that presents: wait for the last copy, open it in Direct3D 11 when it is new, and return its view. */
-ID3D11ShaderResourceView *scene_view() {
-    if (!g_scene.copied || g_scene.failed) return nullptr;
+/* On the thread that presents: the view of the scene that belongs to the picture that we show, the newest copy or the
+ * one before. */
+ID3D11ShaderResourceView *scene_view(bool newest) {
+    drop_released_scene();
+    if (scene_out_of_date() || !g_scene.copied || g_scene.failed) return nullptr;
     EnterCriticalSection(&g_scene.lock);
     ID3D11ShaderResourceView *view = nullptr;
-    if (g_scene.done9)
-        for (int i = 0; i < 200000 && g_scene.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE; i++) {}
-    if (g_scene.handle && g_scene.handle != g_scene.opened_handle) {
-        release(g_scene.view);
-        release(g_scene.tex11);
-        g_scene.opened_handle = nullptr;
-        if (SUCCEEDED(g_out.dev11->OpenSharedResource(g_scene.handle, __uuidof(ID3D11Texture2D), (void **)&g_scene.tex11)) &&
-            SUCCEEDED(g_out.dev11->CreateShaderResourceView(g_scene.tex11, nullptr, &g_scene.view)))
-            g_scene.opened_handle = g_scene.handle;
-        else
+    const LONG copies = newest || g_scene.copies <= g_scene.first_copy ? g_scene.copies : g_scene.copies - 1;
+    Shared &f = g_scene.frames[copies % kFrames];
+    wait_for_copy(f.done9);
+    if (f.handle && !f.view) {
+        release(f.tex11);
+        if (FAILED(g_out.dev11->OpenSharedResource(f.handle, __uuidof(ID3D11Texture2D), (void **)&f.tex11)) ||
+            FAILED(g_out.dev11->CreateShaderResourceView(f.tex11, nullptr, &f.view)))
             log_line("Real HDR: opening the scene texture in Direct3D 11 failed.");
     }
+    g_scene.tex11 = f.tex11;
+    g_scene.view = f.view;
     view = g_scene.view;
     const int delay = g_settings.scene_offset > 0 ? g_settings.scene_offset : 0;
     if (view) {
@@ -619,7 +742,6 @@ ID3D11ShaderResourceView *scene_view() {
                     FAILED(g_out.dev11->CreateShaderResourceView(g_scene.ring[i], nullptr, &g_scene.ring_view[i])))
                     break;
         }
-        LONG copies = g_scene.copies;
         if (g_scene.ring_view[slots - 1]) {
             if (copies != g_scene.ringed) {
                 g_scene.ringed = copies;
@@ -632,6 +754,8 @@ ID3D11ShaderResourceView *scene_view() {
     LeaveCriticalSection(&g_scene.lock);
     return view;
 }
+
+float filter_lights();
 
 float half_to_float(unsigned short h) {
     unsigned sign = (h >> 15) & 1, exp = (h >> 10) & 31, mant = h & 1023;
@@ -744,10 +868,11 @@ void report(int frame, Source &src, IDirect3DSurface9 *back, HWND override) {
             release(staging);
         }
         log_line("Frame %d: real HDR: curve exponent %.3f; midtones share %.3f (log picture %.3f, log scene %.3f), "
-                 "bright areas share %.4f (log picture %.3f, log scene %.3f); scene centre %.3f %.3f %.3f; scatter %.4f.",
+                 "bright areas share %.4f (log picture %.3f, log scene %.3f); scene centre %.3f %.3f %.3f; scatter %.4f; HDR lights %.2f, share %.4f.",
                  frame, p, k[2], k[2] > 0 ? k[0] / k[2] : 0.0f, k[2] > 0 ? k[1] / k[2] : 0.0f, kh[2],
                  kh[2] > 0 ? kh[0] / kh[2] : 0.0f, kh[2] > 0 ? kh[1] / kh[2] : 0.0f, sc[0], sc[1], sc[2],
-                 k[2] > 0 ? std::sqrt(std::max(0.0f, k[3] / k[2] - (k[0] - k[1]) / k[2] * ((k[0] - k[1]) / k[2]))) : 0.0f);
+                 k[2] > 0 ? std::sqrt(std::max(0.0f, k[3] / k[2] - (k[0] - k[1]) / k[2] * ((k[0] - k[1]) / k[2]))) : 0.0f,
+                 filter_lights(), kh[3]);
     }
     log_line("Frame %d: back buffer %ux%u format %d, centre %08lX; shared texture centre %08lX; HDR output centre %.3f %.3f %.3f.",
              frame, bd.Width, bd.Height, (int)bd.Format, pixel9, pixel11, out[0], out[1], out[2]);
@@ -874,6 +999,58 @@ void log_brightness() {
     if (++lines % 60 == 0) std::fflush(csv);
 }
 
+/* How far lights at night rise with the colour filter style in use: 0 by day and with every style but the "HDR lights"
+ * ones. AppRecipes.ProperShadersFilters.asi exports it, and without that add-on it is 0. */
+float filter_lights() {
+    typedef float(__cdecl * HdrLights)();
+    static HdrLights get = nullptr;
+    static int wait = 0;
+    if (!get && wait-- <= 0) {
+        wait = 300;
+        if (HMODULE filters = GetModuleHandleA("AppRecipes.ProperShadersFilters.asi"))
+            get = (HdrLights)(void *)GetProcAddress(filters, "AppRecipesHdrLights");
+    }
+    return get ? get() : 0.0f;
+}
+
+/* How much Explosion Shockwave distorts the picture, 0 to 1. The mod bends and blurs the finished picture near an
+ * explosion, after we copied the scene, so highlights from the scene would show at their undistorted places. We read the
+ * list of waves in the mod, at offsets that are only valid for version 1.2, which we recognise by its PE header. */
+float picture_distortion() {
+    const DWORD kTimeStamp = 0x6B2F36C0, kImageSize = 0xEF000;
+    const int kWaves = 16, kWaveSize = 0x74;
+    static const unsigned char *mod = nullptr;
+    static int wait = 0;
+    if (!mod) {
+        if (wait-- > 0) return 0.0f;
+        wait = 300;
+        const unsigned char *module = (const unsigned char *)GetModuleHandleA("ExplosionesPro.asi");
+        if (!module) return 0.0f;
+        const IMAGE_NT_HEADERS32 *nt = (const IMAGE_NT_HEADERS32 *)(module + ((const IMAGE_DOS_HEADER *)module)->e_lfanew);
+        if (nt->FileHeader.TimeDateStamp != kTimeStamp || nt->OptionalHeader.SizeOfImage != kImageSize) {
+            wait = 1 << 30;
+            log_line("Explosion Shockwave: not the version we know, so highlights can show doubled during a wave.");
+            return 0.0f;
+        }
+        mod = module;
+        log_line("Explosion Shockwave found: highlights come from the picture during a wave.");
+    }
+    if (!*(const int *)(mod + 0x1208C)) return 0.0f; // the mod is switched off
+    const unsigned now = *(const unsigned *)(mod + 0x125A0);
+    float most = 0.0f;
+    for (int i = 0; i < kWaves; i++) {
+        const unsigned char *wave = mod + 0x49780 + i * kWaveSize;
+        if (!wave[0x10]) continue;
+        const float strength = *(const float *)(wave + 0x14);
+        const float life = *(const int *)(wave + 0x2C) / 100.0f * 1800.0f; // milliseconds
+        const float age = (float)(now - *(const unsigned *)(wave + 0x0C));
+        if (age >= life) continue;
+        /* All of it for the first half of the wave, then less, because the distortion weakens too. */
+        most = std::max(most, std::min(strength / 0.15f, 1.0f) * std::min((1.0f - age / life) * 2.0f, 1.0f));
+    }
+    return most;
+}
+
 /* Draws the HDR output of source s into the swap chain's buffer, with the highlights from the scene (mode 1) or by
  * expanding the SDR picture (mode 0). With measure false, the ratios measured for this frame are used again. */
 bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool measure = true, ID3D11ShaderResourceView *frame = nullptr) {
@@ -888,6 +1065,10 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
     target->Release();
     if (FAILED(hr)) return fail("creating the render target view", hr), false;
 
+    /* We keep the last fit during a wave, because its flash would change the fit. */
+    const float distorted = mode == MODE_SCENE ? picture_distortion() : 0.0f;
+    const bool new_frame = measure;
+    if (distorted > 0.0f) measure = false;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (SUCCEEDED(g_out.ctx->Map(g_out.tone, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         float *tone = (float *)mapped.pData;
@@ -902,9 +1083,12 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
         QueryPerformanceCounter(&now);
         QueryPerformanceFrequency(&frequency);
         double seconds = g_out.last_fit_time.QuadPart ? (double)(now.QuadPart - g_out.last_fit_time.QuadPart) / frequency.QuadPart : 1.0;
-        if (measure) g_out.last_fit_time = now;
+        if (new_frame) g_out.last_fit_time = now;
         tone[6] = (float)(1.0 - std::exp(-std::min(seconds, 1.0) / 0.5));
         tone[7] = g_settings.saturation;
+        tone[8] = filter_lights();
+        tone[9] = distorted;
+        tone[10] = tone[11] = 0.0f;
         g_out.ctx->Unmap(g_out.tone, 0);
     }
     g_out.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -915,12 +1099,12 @@ bool draw_output(Source &s, ID3D11ShaderResourceView *scene, int mode, bool meas
     if (scene && measure && mode == 1) {
         /* The ratios of the finished picture to the scene, averaged down to one pixel. */
         D3D11_VIEWPORT rvp = {0, 0, 256, 128, 0, 1};
-        ID3D11ShaderResourceView *inputs[2] = {frame, scene};
+        ID3D11ShaderResourceView *inputs[5] = {frame, scene, nullptr, nullptr, g_out.fit_view[g_out.fit_current]};
         ID3D11RenderTargetView *targets[3] = {g_out.ratio_rtv, g_out.ratio_high_rtv, g_out.ratio_all_rtv};
         g_out.ctx->OMSetRenderTargets(3, targets, nullptr);
         g_out.ctx->RSSetViewports(1, &rvp);
         g_out.ctx->PSSetShader(g_out.ps_ratio, nullptr, 0);
-        g_out.ctx->PSSetShaderResources(0, 2, inputs);
+        g_out.ctx->PSSetShaderResources(0, 5, inputs);
         g_out.ctx->Draw(3, 0);
         g_out.ctx->OMSetRenderTargets(0, nullptr, nullptr);
         g_out.ctx->GenerateMips(g_out.ratio_view);
@@ -961,7 +1145,7 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override);
 }
 extern DWORD g_last_frame_tick;
 
-/* The toggle key cycles: highlights from the scene, stretched picture, off. Off shows the finished SDR picture
+/* The toggle key cycles: highlights from the scene, stretched picture, off. The key saves the mode in the ini. Off shows the finished SDR picture
  * unchanged at paper white, with no scene copy and no measuring pass. (Handing the window back to Direct3D 9 left the
  * picture frozen: once a flip swap chain was on the window, Direct3D 9's frames no longer reached the screen.) The
  * game's help box says what is on. */
@@ -1038,7 +1222,11 @@ void check_toggle_key() {
     bool down = (GetAsyncKeyState(g_settings.toggle_key) & 0x8000) != 0;
     if (down == was_down) return;
     was_down = down;
-    if (down && g_out.window && GetForegroundWindow() == GetAncestor(g_out.window, GA_ROOT)) toggle();
+    if (down && g_out.window && GetForegroundWindow() == GetAncestor(g_out.window, GA_ROOT)) {
+        toggle();
+        const char text[] = {(char)('0' + g_settings.mode), 0};
+        WritePrivateProfileStringA("HDR", "Mode", text, g_ini);
+    }
 }
 
 bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
@@ -1064,18 +1252,25 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     D3DSURFACE_DESC bd;
     back->GetDesc(&bd);
     if (!ensure_size(s, bd.Width, bd.Height)) return back->Release(), false;
-    hr = dev9->StretchRect(back, nullptr, s.shared9_surface, nullptr, D3DTEXF_NONE);
+    /* After a pause of the game or of this device, the frame before is an old one, so we show the new one. */
+    const DWORD now = GetTickCount();
+    const bool newest = g_settings.wait_for_frame || !s.copied || now - s.last_copy > 250;
+    s.last_copy = now;
+    Shared &fresh = s.frames[s.copied % kFrames];
+    Shared &shown = newest ? fresh : s.frames[(s.copied - 1) % kFrames];
+    s.copied++;
+    hr = dev9->StretchRect(back, nullptr, fresh.surface9, nullptr, D3DTEXF_NONE);
     static int frame = 0;
     frame++;
-    bool reporting = frame == 1 || frame == 60 || frame % 1200 == 0;
+    bool reporting = g_settings.status_report && (frame == 1 || frame == 60 || frame % 1200 == 0);
     if (FAILED(hr)) return back->Release(), fail("StretchRect into the shared texture", hr), false;
-    if (s.done9) {
-        s.done9->Issue(D3DISSUE_END);
-        while (s.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {}
-    }
-
+    if (fresh.done9) fresh.done9->Issue(D3DISSUE_END);
     if (g_settings.scene_copy_at_present && g_settings.mode == MODE_SCENE) copy_scene();
-    ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view() : nullptr;
+    if (fresh.done9) fresh.done9->GetData(nullptr, 0, D3DGETDATA_FLUSH); // the graphics card starts with it now
+    wait_for_copy(shown.done9);
+    s.shared11 = shown.tex11;
+    s.shared_view = shown.view;
+    ID3D11ShaderResourceView *scene = g_out.ratio_view && g_settings.mode == MODE_SCENE ? scene_view(newest) : nullptr;
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
     /* With a negative SceneOffset the picture is older than the scene: we show an older picture with the current
      * scene. The last kPictureRing pictures are kept for that. */
@@ -1107,7 +1302,12 @@ bool show_frame(IDirect3DDevice9 *dev9, HWND override) {
     if (!draw_output(s, scene, g_settings.mode, true, frame_view)) return back->Release(), false;
     if (reporting) report(frame, s, back, override);
     if (g_settings.test_exit_after_seconds > 0) test::before_present(s, back, override);
+    const double before = milliseconds();
     hr = g_out.chain->Present(0, 0);
+    g_times.presented += milliseconds() - before;
+    g_times.frames++;
+    DXGI_FRAME_STATISTICS statistics;
+    if (SUCCEEDED(g_out.chain->GetFrameStatistics(&statistics))) g_times.refreshes = statistics.SyncRefreshCount;
     if (FAILED(hr)) return back->Release(), fail("Present of the swap chain", hr), false;
     g_last_frame_tick = GetTickCount();
     if (g_settings.test_start_new_game || g_settings.test_exit_after_seconds > 0) test::after_frame();
@@ -1292,11 +1492,11 @@ void before_present(Source &s, IDirect3DSurface9 *back, HWND override) {
      * with the peak as white. */
     static const char *const names[2][2] = {{"AppRecipes.HdrOutput.test-expand.bmp", "AppRecipes.HdrOutput.test-expand-peak.bmp"},
                                             {"AppRecipes.HdrOutput.test-scene.bmp", "AppRecipes.HdrOutput.test-scene-peak.bmp"}};
-    ID3D11ShaderResourceView *scene = scene_view();
+    ID3D11ShaderResourceView *scene = scene_view(true);
     if (!scene && g_settings.debug_fake_scene) scene = s.shared_view;
     {
         /* What the output shader reads from the constant buffer and the ratio textures, drawn as colour. */
-        draw_output(s, scene, 2, false);
+        draw_output(s, scene, MODE_DIAGNOSTICS, false);
         ID3D11Texture2D *target = nullptr, *one = nullptr;
         if (SUCCEEDED(g_out.chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void **)&target))) {
             D3D11_TEXTURE2D_DESC td;
@@ -1454,7 +1654,7 @@ HRESULT STDMETHODCALLTYPE swapchain_present_hook(IDirect3DSwapChain9 *chain, con
                                                  const RGNDATA *dirty, DWORD flags) {
     static int calls = 0;
     calls++;
-    if (calls == 1 || calls % 1200 == 0) {
+    if (calls == 1 || (g_settings.status_report && calls % 1200 == 0)) {
         IDirect3DDevice9 *dev = nullptr;
         chain->GetDevice(&dev);
         D3DPRESENT_PARAMETERS pp = {};
@@ -1483,6 +1683,7 @@ HRESULT STDMETHODCALLTYPE create_additional_swapchain_hook(IDirect3DDevice9 *dev
 
 HRESULT STDMETHODCALLTYPE reset_ex_hook(IDirect3DDevice9Ex *dev, D3DPRESENT_PARAMETERS *params, D3DDISPLAYMODEEX *mode) {
     if (Source *s = source_for(dev, false)) release_size_dependent(*s);
+    if (dev == g_scene.dev9) release_scene9();
     return ((ResetExFn)original(dev, VT_RESET_EX))(dev, params, mode);
 }
 
@@ -1508,7 +1709,8 @@ typedef void(__fastcall *SetTextureFn)(void *, void *, const char *, IDirect3DBa
 SetTextureFn set_texture_original;
 
 void __fastcall set_texture_hook(void *effect, void *edx, const char *name, IDirect3DBaseTexture9 *tex) {
-    if (name && name[0] == 'H' && std::strcmp(name, "HdrSceneTex") == 0) g_scene.proper = tex;
+    if (name && name[0] == 'H' && std::strcmp(name, "HdrSceneTex") == 0) set_scene_texture(tex);
+    g_scene.effects_ran = true;
     bool in_composite = composite_calls_left > 0;
     if (in_composite) composite_calls_left--;
     if (log_from && GetTickCount() > log_from && name && seen_count < 64) {
