@@ -29,10 +29,10 @@ The settings are in `AppRecipes.HdrOutput.ini`. The keys are Windows virtual-key
 
 - `PeakNits`: the brightness of the brightest highlights. Set it to what your screen can show.
 - `PaperWhiteNits`: the brightness of white text and of everything up to white.
-- `Mode`: 1 takes the highlights from the scene of Proper Shaders. 0 stretches the finished picture, so everything bright becomes brighter. 2 shows the picture without HDR.
+- `Mode`: 1 takes the highlights from the scene of [Proper Shaders](https://www.patreon.com/djjr). 0 stretches the finished picture, so everything bright becomes brighter. 2 shows the picture without HDR.
 - `ToggleKey`: F9 switches between the three modes while you play.
 - `Saturation`: from 0 to 1, moves reds, bright oranges, greens, blues and purples into the wider colours of HDR. F7 (`SaturationKey`) goes through 0, 10, 20, 30 and 50 %.
-- `SceneOffset`: which scene belongs to the picture, because the upscaler shows pictures later. A wrong value looks like bright trails behind moving lights. F10 (`AlignKey`) goes through the values, and Shift+F10 goes back. The F10 menu of SleekConfig uses the same key, so change one of them when you use both.
+- `SceneOffset`: which scene belongs to the picture, because the upscaler shows pictures later. A wrong value looks like bright trails behind moving lights. F10 (`AlignKey`) goes through the values, and Shift+F10 goes back. The F10 menu of [SleekConfig](https://github.com/pedrolecio/SleekConfig) uses the same key, so change one of them when you use both.
 - `HighlightPower`: only for mode 0. A higher value leaves more of the picture unchanged.
 - `Enabled`: 0 turns the add-on off.
 
@@ -42,11 +42,11 @@ For tests, you can add a section `[Test]`. `StartNewGame = 1` skips the intro an
 
 ## How it works
 
-**The problem.** Direct3D 9 cannot show HDR on Windows. Proper Shaders calculates the scene with 16 bits per colour, so the brightness of lamps and the sun is known, but it is lost when the picture is made for a normal screen.
+**The problem.** Direct3D 9 cannot show HDR on Windows. [Proper Shaders](https://www.patreon.com/djjr) calculates the scene with 16 bits per colour, so the brightness of lamps and the sun is known, but it is lost when the picture is made for a normal screen.
 
-**Showing the picture.** We take the finished frame from the Direct3D 9 device of the game, share it with Direct3D 11 and show it in the game window with a 16-bit scRGB swap chain. The game has a plain Direct3D 9 device, and `d3d9.dll` lets such a device share textures only when one of its fields has a certain value. We read the place of this field from the code of `d3d9.dll`, test it on a separate device, and set it only while we create our textures. We hook `Present` and `Reset` at the start of their code, because Proper Shaders calls both directly.
+**Showing the picture.** We take the finished frame from the Direct3D 9 device of the game, share it with Direct3D 11 and show it in the game window with a 16-bit scRGB swap chain. The game has a plain Direct3D 9 device, and `d3d9.dll` lets such a device share textures only when one of its fields has a certain value. We read the place of this field from the code of `d3d9.dll`, test it on a separate device, and set it only while we create our textures. We hook `Present` and `Reset` at the start of their code, because [Proper Shaders](https://www.patreon.com/djjr) calls both directly.
 
-**Highlights.** We copy the 16-bit scene of Proper Shaders (`HdrSceneTex`). In each frame we work out the curve from scene to picture, as `picture = c * scene^p`, and continue it above white up to `PeakNits`. Up to white, the picture stays as Proper Shaders made it.
+**Highlights.** We copy the 16-bit scene of [Proper Shaders](https://www.patreon.com/djjr) (`HdrSceneTex`). In each frame we work out the curve from scene to picture, as `picture = c * scene^p`, and continue it above white up to `PeakNits`. Up to white, the picture stays as [Proper Shaders](https://www.patreon.com/djjr) made it.
 
 **When something fails,** the game shows its frames through Direct3D 9 as before, and the log contains the reason.
 
@@ -54,7 +54,7 @@ For tests, you can add a section `[Test]`. `StartNewGame = 1` skips the intro an
 
 ## Build and tests
 
-Put the `bin` folder of llvm-mingw in `PATH` and run this in a shell such as Git Bash:
+Put the `bin` folder of [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) in `PATH` and run this in a shell such as [Git Bash](https://git-scm.com/downloads):
 
     sh build.sh
 

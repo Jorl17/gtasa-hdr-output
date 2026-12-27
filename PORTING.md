@@ -7,12 +7,12 @@ picture, so a new version never crashes because of a wrong address.
 
 ## Tools
 
-- `llvm-objdump` from llvm-mingw, for disassembly: `llvm-objdump -d --start-address=0x... --stop-address=0x... file`.
+- `llvm-objdump` from [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), for disassembly: `llvm-objdump -d --start-address=0x... --stop-address=0x... file`.
 - Ghidra headless with the scripts in `tools/ghidra`. `DumpHdr.java` decompiles every function of `ProperShaders.asi`
   that uses the SimulateHDR strings, the HDR post chain strings and `Direct3DCreate9Ex`. Run it with
   `analyzeHeadless <project dir> <name> -import ProperShaders.asi -scriptPath tools/ghidra -postScript DumpHdr.java -deleteProject`.
 - The test mode of the add-on (`[Test] StartNewGame = 1`, `ExitAfterSeconds = 20`), which logs every texture name
-  Proper Shaders binds, with its size and format, and saves pictures of one frame in both modes.
+  [Proper Shaders](https://www.patreon.com/djjr) binds, with its size and format, and saves pictures of one frame in both modes.
 
 `ProperShaders.asi` loads at a different base each time; all addresses below are for its image base `0x10000000`, and
 the add-on works with offsets from the base (RVA).
@@ -34,7 +34,7 @@ it.
 
 `kSetTextureRva = 0xFEA80`, first bytes `kSetTextureCode = 55 8B EC 53 56 57`.
 
-This is a `thiscall` function (effect in ECX; name and texture on the stack; `ret 8`) that Proper Shaders calls for
+This is a `thiscall` function (effect in ECX; name and texture on the stack; `ret 8`) that [Proper Shaders](https://www.patreon.com/djjr) calls for
 every texture parameter of its effects. The add-on watches it for the name `HdrSceneTex` and keeps that texture.
 
 To find it in a new version:
@@ -78,7 +78,7 @@ addresses) and plugin-sdk's offset checks. They are the same for every copy of t
 
 ## 5. After porting
 
-1. Build, and start the game with the test mode of the ini file (`[Test] StartNewGame = 1` and `ExitAfterSeconds = 20`): the log must show "Real HDR: copying Proper Shaders' scene"
+1. Build, and start the game with the test mode of the ini file (`[Test] StartNewGame = 1` and `ExitAfterSeconds = 20`): the log must show "Real HDR: copying [Proper Shaders](https://www.patreon.com/djjr)' scene"
    and a report with a curve exponent between about 1 and 4, and the saved pictures of both modes must differ.
 2. With the upscaler on, check `SceneOffset` by eye with F10 while moving the camera past a bright light: a wrong
-   value shows highlights trailing behind the light. It was 2 with Proper Shaders 12-26.
+   value shows highlights trailing behind the light. It was 2 with [Proper Shaders](https://www.patreon.com/djjr) 12-26.
