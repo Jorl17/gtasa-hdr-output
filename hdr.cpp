@@ -17,7 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
-#include "../plugin-log/plugin_log.h"
+#include "plugin_log.h"
 #include <d3d9.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>

@@ -1,4 +1,26 @@
-# AppRecipes.HdrOutput.asi
+# HDR Output
+
+Real HDR for GTA San Andreas.
+
+An add-on for GTA San Andreas. It is part of [my custom GTA San Andreas mod set](https://github.com/Jorl17/gtasa-mods), the way in which I play the game. That repository lists all the parts.
+
+## What you need
+
+- GTA San Andreas **1.0 US** (`gta_sa.exe`). Other versions have other addresses, and Steam and Rockstar copies must be downgraded first.
+- [Mod Loader](https://github.com/thelink2012/modloader) and an ASI loader.
+- SA Proper Shaders 12-26 by Junior_Djjr and Jéssica Natália ([Patreon](https://www.patreon.com/djjr)). The highlights need its upscaler.
+- Windows 11 with HDR switched on, and an HDR screen.
+
+## Install
+
+1. Install everything under "What you need".
+2. Build the add-on, see "Build". There are no ready builds here yet.
+3. Close the game and put the `.asi` file and the `.ini` file into a new folder in `modloader`, for example `modloader/HDR Output/`.
+4. Start the game. The `.log` file next to the add-on says whether it works. To remove the add-on, delete the files again.
+
+I install my own setup with [App Recipes](https://github.com/Jorl17/app-recipes), my personal tool that puts a whole modded game together from a recipe. You do not need it for this add-on.
+
+## Details
 
 HDR output for GTA San Andreas with SA Proper Shaders. Direct3D 9 cannot show HDR on Windows, so we take the finished
 frame from the game's Direct3D 9Ex device (below Proper Shaders), share it with Direct3D 11 and show it in a 16-bit
@@ -30,3 +52,13 @@ Build with llvm-mingw:
     i686-w64-mingw32-clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-missing-field-initializers -shared -s -static hdr.cpp -o AppRecipes.HdrOutput.asi -ld3d9 -ld3d11 -ldxgi
 
 With `[Test] StatusReport = 1` in the ini, we log the state of the output at frames 1 and 60 and then every 1200 frames. The game waits for the graphics card each time, so leave it at 0 for normal play.
+
+## Settings
+
+`AppRecipes.HdrOutput.ini` has the settings, each with an explanation.
+
+Tests: `test_frames.cpp`, `test_mode.cpp`. The comment at the top of each one says how to run it.
+
+## Licence
+
+GNU General Public License, version 3, see [LICENSE](LICENSE). GTA San Andreas belongs to Rockstar Games, and the other mods to their authors. This project has no connection to them.
