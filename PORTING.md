@@ -78,7 +78,7 @@ addresses) and plugin-sdk's offset checks. They are the same for every copy of t
 
 ## 5. After porting
 
-1. Build, and run `test-hdr.sh 20` (in the builds folder): the log must show "Real HDR: copying Proper Shaders' scene"
+1. Build, and start the game with the test mode of the ini file (`[Test] StartNewGame = 1` and `ExitAfterSeconds = 20`): the log must show "Real HDR: copying Proper Shaders' scene"
    and a report with a curve exponent between about 1 and 4, and the saved pictures of both modes must differ.
 2. With the upscaler on, check `SceneOffset` by eye with F10 while moving the camera past a bright light: a wrong
    value shows highlights trailing behind the light. It was 2 with Proper Shaders 12-26.
