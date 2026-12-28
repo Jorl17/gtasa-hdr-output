@@ -8,7 +8,7 @@ This is one part of [my custom GTA San Andreas mod set](https://github.com/Jorl1
 
 - GTA San Andreas **1.0 US** (`gta_sa.exe`). If you have the Steam or the Rockstar version, downgrade it to 1.0 US first.
 - [Mod Loader](https://github.com/thelink2012/modloader) and an [ASI loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader).
-- [SA Proper Shaders](https://www.patreon.com/djjr) 12-26 by Junior_Djjr and Jéssica Natália. The bright highlights need its upscaler.
+- [SA Proper Shaders](https://www.patreon.com/djjr) 12-26 by Junior_Djjr and Jéssica Natália. The upscaler is necessary for the bright highlights.
 - Windows 11 with HDR switched on, and an HDR screen.
 - [llvm-mingw](https://github.com/mstorsjo/llvm-mingw), to build the add-on. There is no finished file to download yet.
 
@@ -44,11 +44,11 @@ For tests, you can add a section `[Test]`. `StartNewGame = 1` skips the intro an
 
 **The problem.** Direct3D 9 cannot show HDR on Windows. [Proper Shaders](https://www.patreon.com/djjr) calculates the scene with 16 bits per colour, so the brightness of lamps and the sun is known, but it is lost when the picture is made for a normal screen.
 
-**Showing the picture.** We take the finished frame from the Direct3D 9 device of the game, share it with Direct3D 11 and show it in the game window with a 16-bit scRGB swap chain. The game has a plain Direct3D 9 device, and `d3d9.dll` lets such a device share textures only when one of its fields has a certain value. We read the place of this field from the code of `d3d9.dll`, test it on a separate device, and set it only while we create our textures. We hook `Present` and `Reset` at the start of their code, because [Proper Shaders](https://www.patreon.com/djjr) calls both directly.
+**Showing the picture.** We take the finished frame from the Direct3D 9 device of the game, share it with Direct3D 11 and show it in the game window with a 16-bit scRGB swap chain. The device of the game is a plain Direct3D 9 device, and `d3d9.dll` lets such a device share textures only when one of its fields has a certain value. We read the place of this field from the code of `d3d9.dll`, test it on a separate device, and set it only while we create our textures. We hook `Present` and `Reset` at the start of their code, because [Proper Shaders](https://www.patreon.com/djjr) calls both directly.
 
 **Highlights.** We copy the 16-bit scene of [Proper Shaders](https://www.patreon.com/djjr) (`HdrSceneTex`). In each frame we work out the curve from scene to picture, as `picture = c * scene^p`, and continue it above white up to `PeakNits`. Up to white, the picture stays as [Proper Shaders](https://www.patreon.com/djjr) made it.
 
-**When something fails,** the game shows its frames through Direct3D 9 as before, and the log contains the reason.
+**When something fails,** you see the game through Direct3D 9 as before, and find the reason in the log.
 
 [HDR-for-Proper-Shaders.md](HDR-for-Proper-Shaders.md) explains each step in detail. [PORTING.md](PORTING.md) lists every address and how to find it in another version.
 
